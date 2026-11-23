@@ -1731,7 +1731,10 @@ class PlayerWebos extends PlayerBase {
           seekFailed = true;
         }
 
-        if (!_isCurrentStreamHls && (targetMs - preSeekMs).abs() > 4000) {
+        // Normal hardware decoders snap backward up to one GOP (~2-8 s) to the nearest
+        // preceding keyframe; allow up to 10 s backward snap-back without treating it
+        // as an unseekable MKV. Error 702 and seekTo exceptions still hot-swap immediately.
+        if (!_isCurrentStreamHls && (targetMs - preSeekMs).abs() > 10000) {
           if (!seekFailed && !_saw702Error && !_ndlPositionKnown) {
             // Before the first real position (still loading or resuming) LG reports 0, which is not a stuck seek.
             appLogger.i('[WebOS-NDL] Seek to ${targetMs}ms before playback reported a position; not checking for a stuck playhead');
@@ -1750,11 +1753,12 @@ class PlayerWebos extends PlayerBase {
               }
               try {
                 final cur = await _webosPlatform.getPosition(texId);
-                if ((cur.inMilliseconds - targetMs).abs() <= 4500) {
-                  break; // Seek landed!
+                final curMs = cur.inMilliseconds;
+                if (curMs >= targetMs - 10000 && curMs <= targetMs + 4500) {
+                  break; // Seek landed (allowing preceding-keyframe snap-back).
                 }
-                if (i == attempts - 1 && (cur.inMilliseconds - preSeekMs).abs() < 2000) {
-                  appLogger.w('[WebOS-NDL] Playhead stuck at ${cur.inMilliseconds}ms after seekTo(${targetMs}ms) on MKV');
+                if (i == attempts - 1 && (curMs - preSeekMs).abs() < 2000) {
+                  appLogger.w('[WebOS-NDL] Playhead stuck at ${curMs}ms after seekTo(${targetMs}ms) on MKV');
                   seekFailed = true;
                 }
               } catch (posErr) {
