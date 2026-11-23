@@ -1360,7 +1360,6 @@ class PlayerWebos extends PlayerBase {
     final targetMs = target.inMilliseconds;
     final preSeekMs = sourcePositionFor(currentPosition).inMilliseconds;
     WebosSubtitleClock.instance.notifySeek(targetMs);
-    _mkvExtractor?.notifySeek(targetMs);
 
     final native = _native;
     if (native != null) {
@@ -1378,6 +1377,7 @@ class PlayerWebos extends PlayerBase {
     if (disposed || texId == null) return;
 
     await runSeek(position, () async {
+      _mkvExtractor?.notifySeek(targetMs);
       _saw702Error = false;
       bool seekFailed = false;
       try {
