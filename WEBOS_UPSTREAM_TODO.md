@@ -99,12 +99,36 @@ shows the LG logo.
 
 Why not picked: the platform string changes how servers pick a client profile.
 
+Checked 2026-12-06 against ether `8bb11541f` (v0.3.30, the version running), by running ether's
+own registry code (`clientreg.Policy`, `PlaybackDefaultsForClient`, `SupportsDVProfile`) for both
+identities in a throwaway test (`go test -overlay`; ether's identity is product + platform +
+device, first matching definition wins):
+
+| | `Plezy` / `Linux` / `Linux` (today) | `Plezy` / `webOS` / `LG webOS TV` (a0d01f152) |
+| --- | --- | --- |
+| Policy record | `htpc` | `webos` (definition 19, matched by "webos" in the identity, comes before `htpc`) |
+| Dolby Vision profiles | 5, 7, 8 | none |
+| Subtitle codecs | text and image (PGS, VobSub) | text only |
+| Playback record | `htpc` (MKV, HEVC, 2160p, HDR10) | `htpc` (unchanged: `product equals plezy` comes before `smart-tv`) |
+| Profile 8 direct play | allowed | allowed (`rangeOK` passes via the HDR10 base layer; the file is sent unchanged) |
+| `DOVI*` fields in version metadata | kept | **removed** (`variantInfoForClient` strips them for a client without the profile when an HDR10 base exists) |
+
+So Dolby Vision does not survive as is: the bytes still carry it, but Plezy decides to use the
+native Dolby Vision player from the `DOVIProfile` metadata (`WebosFeedMode.dolbyVision`), which
+ether would no longer send. Plezy would play the HDR10 layer through LG's player. Plezy declares no
+Dolby Vision profiles of its own (its `X-Plex-Client-Profile-Extra` only lists HLS transcode
+targets), and ether parses only `DOVIProfile` refusals from it, not support. Image subtitles would
+also be burned in on any transcode. Not verified against the live server (would need the server
+token).
+
+Ways around it if the platform change is still wanted: an ether owner override for `Plezy` on
+`webOS` with `dolbyVisionProfiles: [5, 7, 8]` and image subtitles; asking ether to match Plezy to
+the `htpc` policy before the `webos` one; or `native_player_mode` = `hdr` on the TV (routes HDR
+files to the native player, which reads Dolby Vision from the file). The HLS benefit below can also
+be had without the platform change (open only the top level's playlist, item 3).
+
 TODO:
-- [ ] ether: check which profile a `Plezy` + `webOS` client gets. Today `Plezy` + `Linux` gets
-      the `htpc` registry preset (Dolby Vision 5/7/8, Matroska allowed, `maxHeight=2160`), seen
-      in `docker logs ether` as `playback client identity ... maxHeightSource="registry preset
-      \"htpc\""`. With `webOS` it may get an LG preset with different Dolby Vision and container
-      rules.
+- [x] ether: which profile a `Plezy` + `webOS` client gets (above).
 - [ ] Benefit to verify: `webOS` makes ether's `singleRungHLSClient` serve a single HLS level,
       which avoids the H.264 -> HEVC switch that stops LG's player (`not-negotiated`, error 100).
 - [ ] Test on the TV after the change: a Dolby Vision profile 8 MKV still direct-plays through
