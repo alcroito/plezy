@@ -427,8 +427,11 @@ class _VideoSettingsSheetState extends State<VideoSettingsSheet> {
   @override
   void didUpdateWidget(covariant VideoSettingsSheet oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // The sheet's builder captures the controls state from when it opened, so a rebuild can carry a
+    // stale zoom; take it only when it differs from the previous widget's value.
+    final previousZoomScale = VideoFilterManager.normalizeZoomScale(oldWidget.trackControlsState.videoZoomScale);
     final nextZoomScale = VideoFilterManager.normalizeZoomScale(_state.videoZoomScale);
-    if (_zoomScale != nextZoomScale) {
+    if (previousZoomScale != nextZoomScale) {
       _zoomScale = nextZoomScale;
     }
   }

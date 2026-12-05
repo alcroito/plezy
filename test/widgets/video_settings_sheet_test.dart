@@ -114,6 +114,75 @@ void main() {
     expect(SettingsService.instance.read(SettingsService.defaultPlaybackSpeed), 8.0);
   });
 
+  group('zoom selection', () {
+    late StateSetter rebuild;
+    late TrackControlsState controlsState;
+
+    Future<void> pumpZoomSheet(WidgetTester tester, List<double> applied) async {
+      controlsState = TrackControlsState(videoZoomScale: 1.0, onVideoZoomChanged: applied.add);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(extensions: const [testMonoTokensAnimated]),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                rebuild = setState;
+                return SizedBox(
+                  width: 900,
+                  height: 4000,
+                  child: VideoSettingsSheet(
+                    player: _FakeSettingsPlayer(),
+                    supportsHdrControl: false,
+                    trackControlsState: controlsState,
+                  ),
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Zoom'));
+      await tester.pumpAndSettle();
+    }
+
+    Finder checkedRow(String label) => find.descendant(
+      of: find.ancestor(of: find.text(label), matching: find.byType(ListTile)),
+      matching: find.byIcon(Symbols.check_rounded),
+    );
+
+    testWidgets('keeps the picked zoom checked when the sheet rebuilds with its opening state', (tester) async {
+      final applied = <double>[];
+      await pumpZoomSheet(tester, applied);
+
+      await tester.tap(find.text('50%'));
+      await tester.pumpAndSettle();
+      rebuild(() => controlsState = TrackControlsState(
+        videoZoomScale: 1.0,
+        onVideoZoomChanged: applied.add,
+      ));
+      await tester.pumpAndSettle();
+
+      expect(applied, [0.5]);
+      expect(checkedRow('50%'), findsOneWidget);
+      expect(checkedRow('100%'), findsNothing);
+    });
+
+    testWidgets('follows a zoom changed outside the sheet', (tester) async {
+      final applied = <double>[];
+      await pumpZoomSheet(tester, applied);
+
+      rebuild(() => controlsState = TrackControlsState(
+        videoZoomScale: 1.5,
+        onVideoZoomChanged: applied.add,
+      ));
+      await tester.pumpAndSettle();
+
+      expect(checkedRow('150%'), findsOneWidget);
+      expect(checkedRow('100%'), findsNothing);
+    });
+  });
+
   testWidgets('applies a picked audio channel limit to the player and stores it', (tester) async {
     await SettingsService.instance.write(SettingsService.downmixCenterBoost, 4);
     await SettingsService.instance.write(SettingsService.audioDownmixNormalize, false);
