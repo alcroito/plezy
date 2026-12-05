@@ -20,36 +20,25 @@ import '../../../utils/app_logger.dart';
 class WebosDirectStreamFallbackRegistry {
   static final WebosDirectStreamFallbackRegistry instance = WebosDirectStreamFallbackRegistry._();
   WebosDirectStreamFallbackRegistry._() {
-    _loadFromDisk();
+    _deleteLegacyCache();
   }
 
+  /// Kept for this app session only: a single failed seek must not send an item to Direct Stream
+  /// on every later play.
   final Set<String> _unseekableKeys = {};
   String? activeRatingKey;
   String? lastRawMkvUrl;
   Map<String, String>? lastHeaders;
   Future<String?> Function()? _buildDirectStreamUrlCallback;
 
-  static final File _cacheFile = File(
+  /// Earlier builds stored the list here permanently.
+  static final File _legacyCacheFile = File(
     '/media/developer/apps/usr/palm/applications/com.edde746.plezy/appdata/webos_unseekable_mkvs.json',
   );
 
-  void _loadFromDisk() {
+  void _deleteLegacyCache() {
     try {
-      if (_cacheFile.existsSync()) {
-        final raw = jsonDecode(_cacheFile.readAsStringSync());
-        if (raw is List) {
-          for (final item in raw) {
-            if (item is String && item.isNotEmpty) _unseekableKeys.add(item);
-          }
-        }
-      }
-    } catch (_) {}
-  }
-
-  void _saveToDisk() {
-    try {
-      _cacheFile.parent.createSync(recursive: true);
-      _cacheFile.writeAsStringSync(jsonEncode(_unseekableKeys.toList()));
+      if (_legacyCacheFile.existsSync()) _legacyCacheFile.deleteSync();
     } catch (_) {}
   }
 
@@ -74,8 +63,7 @@ class WebosDirectStreamFallbackRegistry {
     final key = activeRatingKey;
     if (key != null && key.isNotEmpty) {
       if (_unseekableKeys.add(key)) {
-        appLogger.i('[WebOS-DirectStream] Marked ratingKey=$key as unseekable MKV in persistent cache');
-        _saveToDisk();
+        appLogger.i('[WebOS-DirectStream] Marked ratingKey=$key as unseekable MKV for this session');
       }
     }
   }
