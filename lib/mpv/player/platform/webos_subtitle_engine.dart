@@ -52,6 +52,13 @@ class WebosDirectStreamFallbackRegistry {
     return count;
   }
 
+  /// Forgets one item, so its next play tries direct play. False when it was not marked.
+  bool clearUnseekableItem(String ratingKey) {
+    final removed = _unseekableKeys.remove(ratingKey);
+    if (removed) appLogger.i('[WebOS-DirectStream] Cleared the unseekable MKV mark for ratingKey=$ratingKey');
+    return removed;
+  }
+
   void registerActiveSession({
     required String ratingKey,
     required String? rawMkvUrl,

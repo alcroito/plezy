@@ -23,6 +23,15 @@ void main() {
     expect(registry.unseekableCount, 1);
   });
 
+  test('clearing one item leaves the others marked', () {
+    markActive('100');
+    markActive('200');
+    expect(registry.clearUnseekableItem('100'), isTrue);
+    expect(registry.clearUnseekableItem('100'), isFalse);
+    expect(registry.isKnownUnseekable('100'), isFalse);
+    expect(registry.isKnownUnseekable('200'), isTrue);
+  });
+
   test('clearing lets every marked item try direct play again', () {
     markActive('100');
     markActive('200');

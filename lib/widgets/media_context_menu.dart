@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import '../media/ids.dart';
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
@@ -12,6 +13,7 @@ import '../media/media_item_types.dart';
 import '../media/media_kind.dart';
 import '../media/media_playlist.dart';
 import '../media/media_server_client.dart';
+import '../mpv/player/platform/webos_subtitle_engine.dart';
 import '../metadata_edit/metadata_edit_adapters.dart';
 import '../metadata_edit/metadata_edit_models.dart';
 import '../services/plex_client.dart';
@@ -752,6 +754,11 @@ class MediaContextMenuState extends State<MediaContextMenu> {
       // so we don't fan out to an arbitrary client.
       if (menu.itemBackend != null && mediaKind.hasFileInfo)
         _MenuAction(value: 'fileinfo', icon: Symbols.info_rounded, label: t.mediaMenu.fileInfo),
+      // webOS: only an item this session switched to Direct Stream after a failed seek.
+      if (Platform.isLinux &&
+          isMovieOrEpisode &&
+          WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable(mediaItem.id))
+        _MenuAction(value: 'retry_direct_play', icon: Symbols.restart_alt_rounded, label: t.settings.retryDirectPlay),
       if (PlatformDetector.supportsExternalPlayers() && isMovieOrEpisode)
         _MenuAction(
           value: 'play_external',
@@ -944,6 +951,10 @@ class MediaContextMenuState extends State<MediaContextMenu> {
         break;
       case 'play_external':
         await _handlePlayExternal(context);
+        break;
+      case 'retry_direct_play':
+        WebosDirectStreamFallbackRegistry.instance.clearUnseekableItem(mediaItem.id);
+        if (context.mounted) showAppSnackBar(context, t.settings.retryDirectPlaySuccess);
         break;
       case 'download':
         await _handleDownload(context);
