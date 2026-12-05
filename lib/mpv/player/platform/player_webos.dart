@@ -114,6 +114,9 @@ class PlayerWebos extends PlayerBase {
   int _sourceCounter = 0;
   int? _currentSourceId;
   Rect _lastViewRect = const Rect.fromLTWH(0, 0, 1920, 1080);
+  int _boxFitMode = 0;
+  double _videoZoom = 1.0;
+  String? _lastPlacementLog;
 
   MediaSourceInfo? _pendingMediaInfo;
   Map<String, String>? _lastHeaders;
@@ -740,6 +743,7 @@ class PlayerWebos extends PlayerBase {
       audioStream: _initialAudioStreamIndex,
       screenSize: await _feedScreenSize(),
     );
+    controller.placement = (video) => _nativePlacement(video, controller.screenSize);
     _native = controller;
     try {
       await controller.initialize();
@@ -1044,15 +1048,98 @@ class PlayerWebos extends PlayerBase {
     final texId = _textureId;
     if (disposed || texId == null || audioOnly) return;
     if (_lastViewRect.width <= 0 || _lastViewRect.height <= 0) return;
+    final video = _webosPlatform.videoSize(texId);
+    final rects = videoRects(video, _lastViewRect, _boxFitMode, _videoZoom, cropSource: true);
+    _logPlacement('NDL', video, _lastViewRect, rects);
     try {
       await _webosPlatform.viewRect(
         texId,
-        _lastViewRect.left,
-        _lastViewRect.top,
-        _lastViewRect.width,
-        _lastViewRect.height,
+        rects.dst.left,
+        rects.dst.top,
+        rects.dst.width,
+        rects.dst.height,
+        src: rects.src,
       );
-    } catch (_) {}
+    } catch (e) {
+      appLogger.w('[WebOS-NDL] Video window resize failed', error: e);
+    }
+  }
+
+  @override
+  Future<void> setBoxFitMode(int mode) async {
+    _boxFitMode = mode;
+    await _applyVideoPlacement();
+  }
+
+  @override
+  Future<void> setVideoZoom(double scale) async {
+    _videoZoom = scale;
+    await _applyVideoPlacement();
+  }
+
+  Future<void> _applyVideoPlacement() async {
+    if (disposed) return;
+    final native = _native;
+    if (native != null) {
+      await native.placeWindow();
+    } else {
+      await updateVideoViewRect(0, 0, 0, 0);
+    }
+  }
+
+  Rect _nativePlacement(Size video, Size screen) {
+    final view = Offset.zero & screen;
+    final rects = videoRects(video, view, _boxFitMode, _videoZoom, cropSource: false);
+    _logPlacement('Feed', video, view, rects);
+    return rects.dst;
+  }
+
+  void _logPlacement(String tag, Size video, Rect view, ({Rect? src, Rect dst}) rects) {
+    String r(Rect? x) => x == null
+        ? 'full'
+        : '[${x.left.round()},${x.top.round()} ${x.width.round()}x${x.height.round()}]';
+    final line =
+        '[WebOS-$tag] Video placement fit=$_boxFitMode zoom=$_videoZoom video=${video.width.toInt()}x${video.height.toInt()} '
+        'view=${r(view)} src=${r(rects.src)} dst=${r(rects.dst)}';
+    if (line == _lastPlacementLog) return;
+    _lastPlacementLog = line;
+    appLogger.i(line);
+  }
+
+  /// Source crop (video pixels; null shows the whole frame) and destination (in [view]'s space) for
+  /// a fit mode (0 contain, 1 cover, 2 stretch) and a zoom factor. With [cropSource] the destination
+  /// stays inside [view] and the source is cropped; without it the destination may extend past
+  /// [view] (the native player, where a source smaller than the video breaks 4K colour).
+  @visibleForTesting
+  static ({Rect? src, Rect dst}) videoRects(
+    Size video,
+    Rect view,
+    int fitMode,
+    double zoom, {
+    required bool cropSource,
+  }) {
+    if (video.isEmpty || view.isEmpty) return (src: null, dst: view);
+    final videoAspect = video.width / video.height;
+    final viewAspect = view.width / view.height;
+    final fitWidth = videoAspect > viewAspect;
+    final Size size = switch (fitMode) {
+      0 => fitWidth ? Size(view.width, view.width / videoAspect) : Size(view.height * videoAspect, view.height),
+      1 => fitWidth ? Size(view.height * videoAspect, view.height) : Size(view.width, view.width / videoAspect),
+      _ => view.size,
+    };
+    final z = zoom > 0 ? zoom : 1.0;
+    final full = Rect.fromCenter(center: view.center, width: size.width * z, height: size.height * z);
+    if (!cropSource) return (src: null, dst: full);
+    final dst = full.intersect(view);
+    if (dst == full) return (src: null, dst: dst);
+    final sx = video.width / full.width, sy = video.height / full.height;
+    final src = Rect.fromLTWH(
+      (dst.left - full.left) * sx,
+      (dst.top - full.top) * sy,
+      dst.width * sx,
+      dst.height * sy,
+    );
+    return (src: src, dst: dst);
   }
 
   Future<void> _disposeBounded(Future<void> dispose) => dispose.timeout(

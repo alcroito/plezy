@@ -448,24 +448,34 @@ class VideoPlayerWebOs extends VideoPlayerPlatform {
     _widgetStates[texId] = state;
   }
 
-  Future<void> viewRect(int texId, double x, double y, double w, double h) {
+  /// [src] crops the video (in video pixels); null shows the whole frame.
+  Future<void> viewRect(int texId, double x, double y, double w, double h,
+      {Rect? src}) {
     var winId = _windowIds[texId] ?? 'invalid';
     var size = _srcSizes[texId] ?? Size(0, 0);
-    var sw = size.width.round();
-    var sh = size.height.round();
+    final srcRect = src == null
+        ? [0, 0, size.width.round(), size.height.round()]
+        : [
+            src.left.round(),
+            src.top.round(),
+            src.width.round(),
+            src.height.round()
+          ];
     var dx = x.round();
     var dy = y.round();
     var dw = w.round();
     var dh = h.round();
     print(
-        'video_player_webos($texId) $winId resize([$sw, $sh] -> [$dx, $dy, $dw, $dh])');
+        'video_player_webos($texId) $winId resize($srcRect -> [$dx, $dy, $dw, $dh])');
 
     return _windowChannel.invokeMethod<void>('resize', {
       'windowId': winId,
-      'srcRect': [0, 0, sw, sh],
+      'srcRect': srcRect,
       'dstRect': [dx, dy, dw, dh],
     });
   }
+
+  Size videoSize(int texId) => _srcSizes[texId] ?? Size.zero;
 
   bool isReady(int texId) {
     var size = _srcSizes[texId] ?? Size(0, 0);

@@ -169,6 +169,10 @@ class NativePlayerController extends ValueNotifier<NativePlayerValue> with Widge
   /// (1920x1080 on upstream's webOS 6 build, 2880x1620 for Plezy on the LG G4), not the panel's.
   final Size screenSize;
 
+  /// Destination of the picture for a video size, in [screenSize] space (it may extend past the
+  /// screen); null fits the picture into the screen. Apply a change with [placeWindow].
+  Rect Function(Size video)? placement;
+
   /// FFmpeg stream index of the audio track; null picks the file's default.
   final int? audioStream;
 
@@ -281,6 +285,9 @@ class NativePlayerController extends ValueNotifier<NativePlayerValue> with Widge
     }
   }
 
+  /// Places the picture again, e.g. after [placement] changed.
+  Future<void> placeWindow() => _placeWindow(value.size);
+
   Future<void> _placeWindow(Size video) async {
     final win = _windowId;
     if (win == null || video.width <= 0 || video.height <= 0 || _disposed) return;
@@ -291,7 +298,11 @@ class NativePlayerController extends ValueNotifier<NativePlayerValue> with Widge
       dh = sh;
       dw = sh * video.width / video.height;
     }
-    final dst = [((sw - dw) / 2).round(), ((sh - dh) / 2).round(), dw.round(), dh.round()];
+    var dst = [((sw - dw) / 2).round(), ((sh - dh) / 2).round(), dw.round(), dh.round()];
+    final custom = placement?.call(video);
+    if (custom != null) {
+      dst = [custom.left.round(), custom.top.round(), custom.width.round(), custom.height.round()];
+    }
     final rects = {
       'windowId': win,
       'srcRect': [0, 0, video.width.toInt(), video.height.toInt()],
