@@ -130,6 +130,7 @@ class PlayerWebos extends PlayerBase {
   bool _isHotSwapping = false;
   bool _saw702Error = false;
   bool _posQueryInFlight = false;
+  bool _ndlPositionKnown = false;
 
   // Subtitle state
   final ValueNotifier<List<WebosSubtitleCue>> activeSubtitleCues = ValueNotifier<List<WebosSubtitleCue>>(const []);
@@ -409,6 +410,7 @@ class PlayerWebos extends PlayerBase {
     var isHls = resolvedUri.contains('.m3u8') || resolvedUri.contains('start.m3u8');
     _isCurrentStreamHls = isHls;
     _saw702Error = false;
+    _ndlPositionKnown = false;
 
     final feedReason = media.uri == _feedFailedUri ? null : _feedReason(isHls: isHls, isLive: isLive);
     if (feedReason != null) {
@@ -663,6 +665,7 @@ class PlayerWebos extends PlayerBase {
               }
             }
             _targetResumeStartMs = 0;
+            if (posMs > 0) _ndlPositionKnown = true;
             handlePropertyChange('time-pos', posMs / 1000.0, sourceId: sourceId);
             _refreshActiveSubtitleCues();
           }
@@ -1365,16 +1368,21 @@ class PlayerWebos extends PlayerBase {
       }
 
       if (!_isCurrentStreamHls && (targetMs - preSeekMs).abs() > 4000) {
-        if (!seekFailed && !_saw702Error) {
-          for (int i = 0; i < 4; i++) {
-            await Future<void>.delayed(const Duration(milliseconds: 110));
+        if (!seekFailed && !_saw702Error && !_ndlPositionKnown) {
+          // Before the first real position (still loading or resuming) LG reports 0, which is not a stuck seek.
+          appLogger.i('[WebOS-NDL] Seek to ${targetMs}ms before playback reported a position; not checking for a stuck playhead');
+        } else if (!seekFailed && !_saw702Error) {
+          // A seek in a remote MKV can take LG's player a few seconds (it fetches the index and a new range).
+          const attempts = 25;
+          for (int i = 0; i < attempts; i++) {
+            await Future<void>.delayed(const Duration(milliseconds: 120));
             if (disposed || _saw702Error || _isHotSwapping) break;
             try {
               final cur = await _webosPlatform.getPosition(texId);
               if ((cur.inMilliseconds - targetMs).abs() <= 4500) {
                 break; // Seek landed!
               }
-              if (i == 3 && (cur.inMilliseconds - preSeekMs).abs() < 2000) {
+              if (i == attempts - 1 && (cur.inMilliseconds - preSeekMs).abs() < 2000) {
                 appLogger.w('[WebOS-NDL] Playhead stuck at ${cur.inMilliseconds}ms after seekTo(${targetMs}ms) on MKV');
                 seekFailed = true;
               }
