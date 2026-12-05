@@ -8,12 +8,16 @@ import '../../models/audio_channel_limit.dart';
 import '../../models/audio_quality_preset.dart';
 import '../../models/transcode_quality_preset.dart';
 import '../../models/player_setting_scope.dart';
+import '../../mpv/player/platform/webos_subtitle_engine.dart';
 import '../../utils/audio_channel_limit_labels.dart';
 import '../../utils/quality_preset_labels.dart';
 import '../../services/settings_service.dart';
 import '../../services/video_decode_capabilities.dart';
 import '../../utils/codec_utils.dart';
 import '../../utils/platform_detector.dart';
+import '../../utils/snackbar_helper.dart';
+import '../../widgets/app_icon.dart';
+import '../../widgets/focusable_list_tile.dart';
 import '../../widgets/setting_tile.dart';
 import '../../widgets/settings_builder.dart';
 import '../../widgets/settings_page.dart';
@@ -77,6 +81,8 @@ class PlaybackSettingsScreen extends StatelessWidget {
                 if (exoActive) _playbackBufferTile(),
                 if (exoActive) _tunneledPlaybackTile(),
                 if (PlatformDetector.supportsPictureInPicture()) _autoPipTile(),
+                // webOS: Platform.isLinux is the TV in this port.
+                if (Platform.isLinux) _retryDirectPlayTile(context),
               ],
             ),
 
@@ -450,6 +456,16 @@ class PlaybackSettingsScreen extends StatelessWidget {
             : (player.id == 'system_default' ? t.externalPlayer.systemDefault : player.name),
         destinationBuilder: (_) => const ExternalPlayerScreen(),
       );
+    },
+  );
+
+  Widget _retryDirectPlayTile(BuildContext context) => FocusableListTile(
+    leading: const AppIcon(Symbols.restart_alt_rounded, fill: 1),
+    title: Text(t.settings.retryDirectPlay),
+    subtitle: Text(t.settings.retryDirectPlayDescription),
+    onTap: () {
+      WebosDirectStreamFallbackRegistry.instance.clearUnseekable();
+      showAppSnackBar(context, t.settings.retryDirectPlaySuccess);
     },
   );
 

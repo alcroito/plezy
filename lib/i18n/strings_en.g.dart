@@ -899,6 +899,15 @@ class Translations$settings$en {
 	/// en: 'Image cache cleared successfully'
 	String get clearImageCacheSuccess => 'Image cache cleared successfully';
 
+	/// en: 'Retry Direct Play'
+	String get retryDirectPlay => 'Retry Direct Play';
+
+	/// en: 'Titles that switched to server streaming after a failed seek try direct play again.'
+	String get retryDirectPlayDescription => 'Titles that switched to server streaming after a failed seek try direct play again.';
+
+	/// en: 'Direct play will be tried again'
+	String get retryDirectPlaySuccess => 'Direct play will be tried again';
+
 	/// en: 'Reset Settings'
 	String get resetSettings => 'Reset Settings';
 
@@ -8414,6 +8423,9 @@ extension on Translations {
 			'settings.clearImageCache' => 'Clear Image Cache',
 			'settings.clearImageCacheDescription' => 'Clear cached artwork and thumbnails. Images may load slower until downloaded again.',
 			'settings.clearImageCacheSuccess' => 'Image cache cleared successfully',
+			'settings.retryDirectPlay' => 'Retry Direct Play',
+			'settings.retryDirectPlayDescription' => 'Titles that switched to server streaming after a failed seek try direct play again.',
+			'settings.retryDirectPlaySuccess' => 'Direct play will be tried again',
 			'settings.resetSettings' => 'Reset Settings',
 			'settings.resetSettingsDescription' => 'Restore default settings. This can\'t be undone.',
 			'settings.resetSettingsSuccess' => 'Settings reset successfully',

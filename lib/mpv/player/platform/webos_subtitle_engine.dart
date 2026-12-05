@@ -42,6 +42,16 @@ class WebosDirectStreamFallbackRegistry {
     } catch (_) {}
   }
 
+  int get unseekableCount => _unseekableKeys.length;
+
+  /// Forgets every item marked unseekable in this session, so their next play tries direct play.
+  int clearUnseekable() {
+    final count = _unseekableKeys.length;
+    _unseekableKeys.clear();
+    appLogger.i('[WebOS-DirectStream] Cleared $count unseekable MKV mark(s)');
+    return count;
+  }
+
   void registerActiveSession({
     required String ratingKey,
     required String? rawMkvUrl,
