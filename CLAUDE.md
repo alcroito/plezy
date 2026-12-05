@@ -23,7 +23,8 @@ hardware video through LG's `NDL_media` and a custom subtitle engine.
 | `BUILD_WEBOS.md` | Author's build guide, toolchain versions, vendored dependencies |
 | `WEBOS_CI.md` | CI workflow, `scripts/webos/ci/*`, cache, releases, Homebrew Channel format |
 | `WEBOS_COMPAT_PATCHING.md` | Why the webOS 24 package exists, what the patching does, risks |
-| `WEBOS_DEVICE_NOTES.md` | TV access (SSH, Glasshouse), logs, install loop, gotchas, Magic Remote fix, cursor lag (graphics engine failure), memory, debugging techniques (Wayland trace, pointer and key injection, stall measurement, reading LG binaries), Dolby Vision on webOS 24 (why HDR10, options, ether), syncing with the author's branch, release titles in Play Version |
+| `WEBOS_DEVICE_NOTES.md` | TV access (SSH, Glasshouse), logs, install loop, gotchas, Magic Remote fix, cursor lag (graphics engine failure), memory, debugging techniques (Wayland trace, pointer and key injection, stall measurement, reading LG binaries), Dolby Vision on webOS 24 (why HDR10, options, ether), syncing with the author's branch, release titles in Play Version, aspect ratio and zoom, unseekable MKVs and the Direct Stream fallback (ether HLS failure) |
+| `WEBOS_UPSTREAM_TODO.md` | Commits from the author's `origin/webos` not yet ported (1080p surface, Back double-pop, HLS 503 / burn-in fallback, platform `webOS`) with checklists; table of the 2026-12-06 picks |
 | `WEBOS_DOLBY_VISION_REVIEW.md` | Review of the Dolby Vision path (webos_native_player) against plx-native: findings, fixes, TV test order |
 | `WEBOS_LEGACY_REVIEW.md` | Older-webOS workarounds compared with the legacy-webos projects; backport candidates |
 | `CLAUDE.local.md` | Local only (not committed): TV address, checkout path, VM setup; may not exist |
@@ -57,6 +58,7 @@ hardware video through LG's `NDL_media` and a custom subtitle engine.
 | `lib/mpv/player/platform/player_webos.dart` | Video player on top of `video_player_webos` (NDL) |
 | `lib/mpv/player/platform/webos_subtitle_engine.dart` | ASS/SSA, SRT/VTT, PGS rendering and MKV subtitle demuxing |
 | `lib/main.dart` | webOS key, back-policy and pointer hooks (`_installWebosBackAndNavigationHooks`) |
+| `lib/mpv/player/platform/webos_subtitle_engine.dart` `WebosDirectStreamFallbackRegistry` | Unseekable MKVs (session only) and the switch to the server's stream; cleared by "Retry Direct Play" (Settings > Playback, item menus) |
 | `lib/utils/app_logger.dart` | Also appends every log line to the app's `appdata/plezy_runtime.log` on the TV (native stderr: `plezy_native.log`) |
 | `webos_plugins/webos_native_player/` | FFmpeg-fed player used for Dolby Vision (see its `README.md`); chosen in `player_webos.dart` (`WebosFeedMode`) |
 | `scripts/webos/` | `env.sh`, `build_32bit_ipk.sh`, `ci/` (setup, build, Homebrew repo, publish), `build_native_player_ffmpeg.sh` (FFmpeg + mbedtls for the plugin), `native_player_host_test.sh` (VM test of the plugin) |
@@ -119,5 +121,13 @@ network-input socket) keys and pointer, but only with stdin kept open:
   (`WEBOS_DEVICE_NOTES.md` section 10).
 - The patched package keeps app data (including the Plex token) in `<app dir>/appdata/flutter`
   (mode 0700) since v2.26.0-webos.9, moved from the old world-writable
-  `/media/developer/temp/plezy_appdata` on first start; not yet verified on a TV
-  (`WEBOS_COMPAT_PATCHING.md` sections 5 and 7).
+  `/media/developer/temp/plezy_appdata` on first start. On the G4 the settings database and
+  subtitle preference are in `appdata/flutter` with mode 0700 (seen 2026-12-05); whether the old
+  folder was moved was not checked (`WEBOS_COMPAT_PATCHING.md` sections 5 and 7).
+- Direct Stream fallback on an ether server can fail on LG's player: ether's HLS ladder mixes HEVC
+  and H.264 levels and GStreamer stops on the switch (`not-negotiated`, error 100); reported as
+  braedonsaunders/ether#1179 (`WEBOS_DEVICE_NOTES.md` section 16). The fallback also burns embedded
+  subtitles in, forcing a video re-encode.
+- Not yet tested on a TV: the seek-check and session-only unseekable changes, "Retry Direct
+  Play", and most of the upstream picks of 2026-12-06 (only start-up and one direct play checked;
+  `WEBOS_UPSTREAM_TODO.md`).

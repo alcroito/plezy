@@ -1,4 +1,4 @@
-# webOS Device Notes: Connecting, Installing, Logs, Gotchas, Magic Remote, Debugging
+# webOS Device Notes: Connecting, Installing, Logs, Gotchas, Magic Remote, Debugging, Playback
 
 Practical notes from working on a real TV. Related docs: `BUILD_WEBOS.md` (manual build),
 `WEBOS_CI.md` (CI and releases), `WEBOS_COMPAT_PATCHING.md` (the webOS 24 package).
@@ -44,6 +44,9 @@ ssh root@$TV 'cat /var/run/nyx/os_info.json; uname -m'
 | `.../com.edde746.plezy/appdata/plezy_runtime.log` | **App log**, written by `lib/utils/app_logger.dart`; survives reinstalls |
 | `<app dir>/appdata/flutter/` | App data redirected by `libwebos_compat32.so` (settings, databases, image cache); mode `0700`, since v2.26.0-webos.9 |
 | `/media/developer/temp/plezy_appdata/` | The old app data folder (mode `0777`), moved to `appdata/flutter` on the first start of v2.26.0-webos.9 |
+| `<app dir>/appdata/flutter/webos_sub_pref.json` | Remembered subtitle choice. Since the upstream batch 2 pick (2026-12-06) written here (the shim's redirected app data folder); the older `appdata/webos_sub_pref.json` is still read if the new one is missing |
+| `<app dir>/appdata/native_player_mode`, `native_player_window` | Test overrides for the Dolby Vision player (section 12) |
+| `<app dir>/appdata/flutter/com.edde746.plezy/shared_preferences.db` | Plezy's settings: one SQLite row holding a JSON object; edit it only while Plezy is closed |
 | `/var/log/messages` | System log: compositor, remote input, the Flutter embedder's own lines; rotated often (`messages.0.gz` ...) |
 
 Check the running process:
@@ -61,7 +64,15 @@ ssh root@$TV 'tail -n 50 /media/developer/apps/usr/palm/applications/com.edde746
 ```
 
 Each launch starts with `Startup phase: phase=dart_main`. Lines tagged `[WebOS-Back]` and
-`[WebOS-HWKey]` come from the webOS hooks in `lib/main.dart`.
+`[WebOS-HWKey]` come from the webOS hooks in `lib/main.dart`. Playback lines:
+
+| Tag | Meaning |
+| --- | --- |
+| `[WebOS-NDL] Opening ... isHls=false` | LG's player plays the file directly; `isHls=true` is the server's stream (`start.m3u8`) |
+| `[WebOS-Feed] Opening ... (Dolby Vision profile N)` | The native player (section 12) |
+| `[WebOS-NDL\|Feed] Video placement fit=.. zoom=.. video=.. view=.. src=.. dst=..` | Where the picture is placed (section 15) |
+| `[WebOS-DirectStream] ...` | Unseekable detection and the switch to the server's stream (section 16) |
+| `[WebOS-NDL] Playback error ... 100 Playing error` | LG's player gave up; the reason is in `/var/log/messages` (`starfish-media-pipeline`) |
 
 ### Native log (`plezy_native.log`)
 
@@ -462,6 +473,25 @@ Project name `plezy` and app id `com.edde746.plezy` (set in `webos/meta/appinfo.
 project's `scripts/webos/`, run `flutter-webos build webos --release`, then the script. Installing it
 replaces Plezy on the TV (version `1.0.0`, Glasshouse shows `direction: down`); reinstall Plezy after.
 
+### The server side
+
+When playback fails, compare the TV's log with the server's. The TV's clock can be about a minute
+behind the server's; line up events, not times. For an ether server (Plex-compatible), `docker logs
+--since 30m <container>` shows, per play: `playback delivery decision` (direct play or transcode and
+why), `transcode session starting`, one `ffmpeg started` per HLS quality level requested,
+`player stopped` and `closing idle session`. A session that stops getting requests and is closed
+as idle means the TV's player stopped asking, not that the server failed. Host, container and log
+file locations are in `CLAUDE.local.md`.
+
+LG's own reason for a playback error is in `/var/log/messages`:
+
+```bash
+ssh root@$TV 'zcat /var/log/messages.*.gz | cat - /var/log/messages | grep starfish-media-pipeline | grep -E "GST_MESSAGE_ERROR|NL_MEDIA_INFO" | tail'
+```
+
+`NL_MEDIA_INFO` shows the container, video codec and resolution at the time and `errorCode`. The log
+rotates every few minutes, so read it soon after the failure.
+
 ### Without Glasshouse: luna-send and the network-input socket
 
 All verified over root SSH on the G4. `luna-send` needs an open stdin (gotcha in section 7):
@@ -681,6 +711,25 @@ GLNick deleted `webos-native-working` from `GLNick/plezy-webos`; the active bran
   claim webOS 23 support, which the firmware data contradicts (a 2023 model on webOS 26 has
   glibc 2.38; webOS 23 has glibc 2.31).
 
+On 2026-12-06 `origin/webos` (`09f03068e`, 38 commits since the branch point) was reviewed; the
+active work moved there from `webos-2.26.0`.
+
+- **Picked** (with `-x`): the subtitle overlay phases 1-4 (`90fc477bd`, `04b2d6bac`, `ce8dbb130`,
+  `b3b1dfdd2`), `8d25fd713` (subtitles after rapid forward seeks), stability batches 1-3
+  (`365e607c8`, `946739407`, `0c516e704`: MKV livelock, aborted HTTP reads, memory guards,
+  lifecycle leaks, 702 recovery, idle while paused) and `4f9879a3d` (auto-skip keyframe loop, Back
+  exit dialog on the home screen, no scroll-wheel volume on TV). Conflicts were resolved in favour
+  of this branch's native player, fit and zoom, and session-only unseekable list (section 16); the
+  details are in `WEBOS_UPSTREAM_TODO.md`. Only start-up and one direct play were checked on the
+  TV.
+- **Not picked, with TODO lists in `WEBOS_UPSTREAM_TODO.md`:** `06bb83472` (1920x1080 surface,
+  runner scale 1.0), the Magic Remote Back double-pop fix and the HLS 503 / burn-in fallback (both
+  bundled in `faf6083d8` and `c62603e4b`), and `a0d01f152` (report platform `webOS`).
+- **Not picked:** the native libass series (`04cbc2fba` onwards, with its third IPK and build
+  script changes), `2a8b7ac58` (its own package versioning), `09f03068e` (MyAnimeList Discovery,
+  about 60,000 changed lines) and the CI commits, for the reasons above.
+- A full merge of `origin/webos` conflicts in 13 files (about 71 conflict blocks).
+
 ## 14. Release titles in Play Version
 
 Plex servers can put a title on each `Media` (version) entry. Plex Media Server leaves it empty for
@@ -708,3 +757,67 @@ Known limits:
   probed the file (ether issues #678, #715).
 - Installed on the test TV from the `v2.26.0-webos.4` release; the labels were not yet checked on
   screen.
+
+## 15. Aspect ratio and zoom
+
+The player's aspect button (bottom right) cycles contain (letterbox), cover (fill the screen,
+cropping) and fill (stretch); the settings sheet's Zoom applies 50% to 200% on top. Until
+2026-12-05 both did nothing on webOS: `PlayerWebos` ignored them, and the LG player path always
+placed the whole video over the whole player area, which stretched any video that is not 16:9.
+
+`PlayerWebos` now computes the placement (`PlayerWebos.videoRects`, tests in
+`test/mpv/player_webos_video_rects_test.dart`) and logs it as `[WebOS-NDL|Feed] Video placement`:
+
+- **LG player (NDL):** cover and zoom above 100% crop the source rect (`video_player_webos`
+  `viewRect(src:)`); contain and zoom below 100% shrink the destination.
+- **Native player (Dolby Vision):** cover and zoom above 100% make the destination larger than the
+  screen (negative offsets are accepted), because a source rect smaller than the video breaks 4K
+  colour (section 12). The TV keeps the video's aspect ratio inside the destination, so stretch
+  looks the same as contain on this path.
+
+Verified on the G4 with a 3840x2020 film on both paths: contain, cover, stretch (NDL), zoom 50% and
+150% (native player).
+
+The default comes from Settings > Playback (`default_box_fit_mode`, 0 = contain) and the scope
+setting (`box_fit_scope`). With the scope "off" a button press is not saved, but an old saved
+default is still read: the test TV had `default_box_fit_mode = 1` (cover) left over, which looked
+like "the default zooms in". Fixed on the TV by setting it to 0 with scope "global".
+
+Not handled: anamorphic video (the NDL video size is probably the coded size).
+
+## 16. Unseekable MKVs and the Direct Stream fallback
+
+When LG's player cannot seek in a direct-played MKV (error 702, a throwing seek, or a playhead that
+does not move), Plezy switches to the server's stream (`start.m3u8`, Plex "Direct Stream") at the
+same position and marks the item, so its next play goes to the server's stream directly
+(`WebosDirectStreamFallbackRegistry` in `webos_subtitle_engine.dart`).
+
+Until 2026-12-06 the stuck-playhead check gave LG's player about 0.5 s and ran even before
+playback had a position, and the mark was stored permanently in `appdata/webos_unseekable_mkvs.json`.
+On the G4 a seek 6 s after opening (LG still reported 0 ms) marked a working 1080p HEVC MKV, and every
+later play went to the server's stream. Now:
+
+- The check runs only after LG has reported a position past the resume point, waits about 3 s
+  (25 reads, 120 ms apart), and applies to seeks over 10 s (with keyframe snap-back tolerance from
+  the upstream pick `4f9879a3d`).
+- Marks are kept in memory for the app session only; the old file is deleted on first use.
+- **Retry Direct Play** clears marks: Settings > Playback > Player (all items), and the three-dot
+  menu on a movie or episode detail page or the long-press menu on its card (one item; shown only
+  for a marked item).
+
+Not yet tested on a TV.
+
+**Why the server's stream failed for that title** (ether 0.3.30, 2026-12-05):
+
+1. Plezy's fallback request passes the selected subtitle, so for an embedded ASS track the server
+   burns it in and re-encodes the video, although Plezy also draws the same subtitles itself.
+2. ether's HLS master playlist offered four quality levels: HEVC at the top and H.264 below
+   (it encodes lower levels as H.264 for SDR sources).
+3. LG's player starts on the lowest level and steps up; when it reaches the HEVC level, GStreamer's
+   `hlsdemux2` stops with `streaming stopped, reason not-negotiated (-4)` (it cannot change codec
+   mid-stream), which LG reports as `100 Playing error`. All five attempts failed 10-45 s in.
+
+ether already serves one level to `Plex for LG` and to platform `webOS`, but Plezy reports
+`Linux`. Reported as braedonsaunders/ether#1179. Plezy-side options (not done): ask for
+`subtitles=none` when Plezy renders the subtitle (upstream does this, see `WEBOS_UPSTREAM_TODO.md`
+item 3), open only the top level's playlist, or report platform `webOS` (item 4).
