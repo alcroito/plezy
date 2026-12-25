@@ -374,7 +374,7 @@ void main() {
         ratingKey: 'rk_gop_snap',
         rawMkvUrl: 'http://example.local/anime.mkv',
         headers: null,
-        buildDirectStreamUrl: () async => 'http://example.local/start.m3u8',
+        buildDirectStreamUrl: (_) async => 'http://example.local/start.m3u8',
       );
 
       await webosPlayer.open(Media('http://example.local/anime.mkv', start: const Duration(seconds: 10)));

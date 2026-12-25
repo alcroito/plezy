@@ -11,7 +11,7 @@ void main() {
       ratingKey: key,
       rawMkvUrl: null,
       headers: null,
-      buildDirectStreamUrl: () async => null,
+      buildDirectStreamUrl: (_) async => null,
     );
     registry.markActiveSessionUnseekable();
   }

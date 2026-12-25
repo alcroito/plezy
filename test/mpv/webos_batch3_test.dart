@@ -7,6 +7,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:plezy/media/media_source_info.dart';
 import 'package:plezy/mpv/mpv.dart';
 import 'package:plezy/mpv/player/platform/player_webos.dart';
 import 'package:plezy/mpv/player/platform/webos_subtitle_engine.dart';
@@ -242,7 +243,7 @@ void main() {
         ratingKey: 'rk_conc',
         rawMkvUrl: 'http://example.local/conc.mkv',
         headers: null,
-        buildDirectStreamUrl: () async => 'http://example.local/start.m3u8',
+        buildDirectStreamUrl: (_) async => 'http://example.local/start.m3u8',
       );
 
       await player.open(Media('http://example.local/conc.mkv', start: const Duration(seconds: 10)));
@@ -272,6 +273,73 @@ void main() {
       expect(player.textureId, 1);
     });
 
+    group('Direct Stream audio selection', () {
+      const source = 'http://example.local/audio.mkv';
+      final info = MediaSourceInfo(
+        videoUrl: source,
+        audioTracks: [
+          MediaAudioTrack(id: 501, index: 1, codec: 'ac3', languageCode: 'rus', selected: true),
+          MediaAudioTrack(id: 502, index: 2, codec: 'ac3', languageCode: 'eng', selected: false),
+          MediaAudioTrack(id: 503, index: 3, codec: 'dca', languageCode: 'deu', selected: false),
+        ],
+        subtitleTracks: const [],
+        chapters: const [],
+      );
+
+      Future<(PlayerWebos, List<int?>)> openWith(String uri, {int? audioId, String raw = source}) async {
+        final requested = <int?>[];
+        WebosDirectStreamFallbackRegistry.instance.registerActiveSession(
+          ratingKey: 'rk_audio',
+          rawMkvUrl: raw,
+          headers: null,
+          initialAudioStreamId: audioId,
+          buildDirectStreamUrl: (id) async {
+            requested.add(id);
+            return 'http://example.local/start.m3u8?audio=$id';
+          },
+        );
+        final player = PlayerWebos(platformOverride: fakePlatform);
+        addTearDown(() async => player.dispose());
+        player.setPendingMediaSourceInfo(info);
+        await player.open(Media(uri));
+        fakePlatform.emitEvent(
+          1,
+          VideoEvent(eventType: VideoEventType.initialized, duration: const Duration(minutes: 20)),
+        );
+        await Future<void>.delayed(Duration.zero);
+        return (player, requested);
+      }
+
+      AudioTrack track(PlayerWebos player, String id) => player.state.tracks.audio.firstWhere((t) => t.id == id);
+
+      test('an HLS stream reports the requested track and swaps for another one', () async {
+        final (player, requested) = await openWith('http://example.local/start.m3u8', audioId: 502);
+        expect(player.state.track.audio?.id, 'a_502');
+
+        await player.selectAudioTrack(track(player, 'a_502'));
+        expect(requested, isEmpty);
+
+        await player.selectAudioTrack(track(player, 'a_501'));
+        expect(requested, [501]);
+        expect(fakePlatform.createdDataSources.last.uri, contains('audio=501'));
+        expect(WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable('rk_audio'), isFalse);
+      });
+
+      test('picking DTS during direct play swaps to a Direct Stream, AC-3 does not', () async {
+        final (player, requested) = await openWith(source, audioId: 501);
+        await player.selectAudioTrack(track(player, 'a_502'));
+        expect(requested, isEmpty);
+        await player.selectAudioTrack(track(player, 'a_503'));
+        expect(requested, [503]);
+      });
+
+      test('a session left over from another server is not used', () async {
+        final (player, requested) = await openWith(source, audioId: 501, raw: 'http://other.local/old.mkv');
+        await player.selectAudioTrack(track(player, 'a_503'));
+        expect(requested, isEmpty);
+      });
+    });
+
     test('702 event sets _saw702Error, swaps to HLS Direct Stream, and preserves lastRawMkvUrl', () async {
       final player = PlayerWebos(platformOverride: fakePlatform);
       addTearDown(() async => player.dispose());
@@ -282,7 +350,7 @@ void main() {
         ratingKey: 'rk_no_ds',
         rawMkvUrl: 'http://example.local/movie_a.mkv',
         headers: null,
-        buildDirectStreamUrl: () async => null,
+        buildDirectStreamUrl: (_) async => null,
       );
 
       await player.open(Media('http://example.local/movie_a.mkv'));
@@ -303,7 +371,7 @@ void main() {
         ratingKey: 'rk_with_ds',
         rawMkvUrl: 'http://example.local/preserved_sub_source.mkv',
         headers: null,
-        buildDirectStreamUrl: () async => 'http://example.local/start.m3u8',
+        buildDirectStreamUrl: (_) async => 'http://example.local/start.m3u8',
       );
       await player.seek(const Duration(seconds: 150));
 
@@ -330,7 +398,7 @@ void main() {
         ratingKey: 'rk_fail_ds',
         rawMkvUrl: 'http://example.local/movie_fail.mkv',
         headers: null,
-        buildDirectStreamUrl: () async => 'http://example.local/start.m3u8',
+        buildDirectStreamUrl: (_) async => 'http://example.local/start.m3u8',
       );
 
       await player.open(Media('http://example.local/movie_fail.mkv'));
@@ -360,7 +428,7 @@ void main() {
         ratingKey: 'rk_short_702',
         rawMkvUrl: 'http://example.local/short_seek.mkv',
         headers: null,
-        buildDirectStreamUrl: () async => 'http://example.local/start.m3u8',
+        buildDirectStreamUrl: (_) async => 'http://example.local/start.m3u8',
       );
 
       await player.open(Media('http://example.local/short_seek.mkv'));

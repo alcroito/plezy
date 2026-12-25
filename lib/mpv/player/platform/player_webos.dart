@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 import 'dart:ui';
 
 import 'package:flutter/foundation.dart';
@@ -325,6 +326,10 @@ class PlayerWebos extends PlayerBase {
   final Map<String, int> _subIdToEmbeddedOrderIndex = {};
   final Map<String, String> _subIdToExternalUri = {};
   final Map<String, int> _audioIdToOrderIndex = {};
+  final Map<String, int> _audioIdToStreamId = {};
+  final Map<String, ({String? codec, String? title})> _audioIdToMeta = {};
+  int? _activeHlsAudioStreamId;
+  int? _pendingAudioHotSwapStreamId;
   WebosMkvSubtitleExtractor? _mkvExtractor;
   double _subDelaySeconds = 0.0;
   final VideoPlayerPlatform? _platformOverride;
@@ -409,12 +414,29 @@ class PlayerWebos extends PlayerBase {
   // Jellyfin tracks use id == index and may carry an ordinal fallback, so only Plex indexes are trusted.
   bool _hasRealStreamIndex(MediaAudioTrack a) => a.index != null && a.id != a.index;
 
+  static bool _isWebosUnsupportedAudio(String? codec, String? title) {
+    bool matches(String? raw) {
+      final lower = raw?.trim().toLowerCase() ?? '';
+      return lower.contains('dts') || lower == 'dca' || lower.contains('truehd') || lower == 'mlp';
+    }
+
+    return matches(codec) || matches(title);
+  }
+
+  /// The audio stream the Plex client resolved for this item, null for other backends.
+  int? get _requestedAudioStreamId {
+    final registry = WebosDirectStreamFallbackRegistry.instance;
+    return registry.hasSessionFor(_lastResolvedUri) ? registry.activeAudioStreamId : null;
+  }
+
   List<Map<String, dynamic>> _buildTrackListEntries(List<SubtitleTrack>? externalSubtitles) {
     _subIdToEmbeddedOrderIndex.clear();
     _subIdToExternalUri.clear();
     _subIdToLangCode.clear();
     _audioIdToOrderIndex.clear();
     _audioIdToStreamIndex.clear();
+    _audioIdToStreamId.clear();
+    _audioIdToMeta.clear();
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
     _cachedMkvTrackNum = null;
@@ -430,12 +452,17 @@ class PlayerWebos extends PlayerBase {
     final info = _pendingMediaInfo;
     final audioTracks = info?.audioTracks ?? const <MediaAudioTrack>[];
     if (audioTracks.isNotEmpty) {
+      final requestedId = _activeHlsAudioStreamId ?? _requestedAudioStreamId;
+      var initialIdx = audioTracks.indexWhere((a) => a.id == requestedId);
+      if (initialIdx < 0) initialIdx = audioTracks.indexWhere((a) => a.selected);
+      if (_isCurrentStreamHls) _activeHlsAudioStreamId = audioTracks[max(0, initialIdx)].id;
       for (var i = 0; i < audioTracks.length; i++) {
         final a = audioTracks[i];
         final tid = 'a_${a.id}';
         _audioIdToOrderIndex[tid] = i;
         if (_hasRealStreamIndex(a)) _audioIdToStreamIndex[tid] = a.index!;
-        if (a.selected && _initialAudioOrderIdx == null) {
+        _audioIdToStreamId[tid] = a.id;
+        if (i == initialIdx) {
           _initialAudioOrderIdx = i;
           _initialAudioStreamIndex = _hasRealStreamIndex(a) ? a.index : null;
           _initialAudioTrackId = tid;
@@ -448,6 +475,7 @@ class PlayerWebos extends PlayerBase {
             : ((a.displayTitle != null && a.displayTitle!.trim().isNotEmpty)
                 ? a.displayTitle!.trim()
                 : a.language?.trim());
+        _audioIdToMeta[tid] = (codec: a.codec, title: a.displayTitle ?? titleStr);
 
         entries.add({
           'id': tid,
@@ -459,7 +487,8 @@ class PlayerWebos extends PlayerBase {
           'default': a.selected,
           // NDL_media startet physisch immer auf Spur 0; dadurch erkennt TrackManager
           // zuverlässig, wenn eine andere Spur (z.B. Deutsch) gewählt werden muss!
-          'selected': i == 0,
+          // A Direct Stream carries only the requested track.
+          'selected': i == (_isCurrentStreamHls ? max(0, initialIdx) : 0),
         });
       }
     } else {
@@ -613,6 +642,8 @@ class PlayerWebos extends PlayerBase {
     _lastResolvedUri = resolvedUri;
     var isHls = resolvedUri.contains('.m3u8') || resolvedUri.contains('start.m3u8');
     _isCurrentStreamHls = isHls;
+    _activeHlsAudioStreamId = isHls ? _requestedAudioStreamId : null;
+    _pendingAudioHotSwapStreamId = null;
     _saw702Error = false;
     _ndlPositionKnown = false;
 
@@ -686,6 +717,7 @@ class PlayerWebos extends PlayerBase {
             _lastResolvedUri = resolvedUri;
             isHls = true;
             _isCurrentStreamHls = true;
+            _activeHlsAudioStreamId = _requestedAudioStreamId;
             texId = await _webosPlatform.create(
               DataSource(
                 sourceType: DataSourceType.network,
@@ -753,7 +785,7 @@ class PlayerWebos extends PlayerBase {
               );
 
               handlePropertyChange('track-list', trackEntries, sourceId: sourceId);
-              if (_initialAudioOrderIdx != null && _initialAudioOrderIdx! > 0) {
+              if (!_isCurrentStreamHls && _initialAudioOrderIdx != null && _initialAudioOrderIdx! > 0) {
                 unawaited(_auxWebosChannel.invokeMethod<void>('selectTrack', {
                   'textureId': texId,
                   'type': 'audio',
@@ -1483,6 +1515,8 @@ class PlayerWebos extends PlayerBase {
     _mkvExtractor = null;
     _loadedExternalSubtitles.clear();
     _loadedExternalPrefixMaxEndMs.clear();
+    _activeHlsAudioStreamId = null;
+    _pendingAudioHotSwapStreamId = null;
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
     _cachedMkvTrackNum = null;
@@ -1532,8 +1566,17 @@ class PlayerWebos extends PlayerBase {
     setSeekable(false);
   }
 
-  Future<bool> _hotSwapToDirectStream(int targetPosMs, {bool emitErrorOnFailure = true}) async {
-    if (_isClosed || _isHotSwapping) return false;
+  Future<bool> _hotSwapToDirectStream(
+    int targetPosMs, {
+    bool emitErrorOnFailure = true,
+    int? audioStreamIdOverride,
+    bool markUnseekable = true,
+  }) async {
+    if (_isClosed) return false;
+    if (_isHotSwapping) {
+      if (audioStreamIdOverride != null) _pendingAudioHotSwapStreamId = audioStreamIdOverride;
+      return false;
+    }
     final sourceId = _currentSourceId;
     if (sourceId == null) return false;
 
@@ -1541,7 +1584,11 @@ class PlayerWebos extends PlayerBase {
     bool oldTextureDisposed = false;
     String? failureMessage;
     try {
-      final dsUrl = await WebosDirectStreamFallbackRegistry.instance.obtainDirectStreamUrl();
+      final audioStreamId = audioStreamIdOverride ?? _activeHlsAudioStreamId ?? _requestedAudioStreamId;
+      final dsUrl = await WebosDirectStreamFallbackRegistry.instance.obtainDirectStreamUrl(
+        audioStreamId: audioStreamId,
+        markUnseekable: markUnseekable,
+      );
       if (_isClosed || dsUrl == null || dsUrl.isEmpty || _currentSourceId != sourceId) {
         return false;
       }
@@ -1549,6 +1596,7 @@ class PlayerWebos extends PlayerBase {
       final resolvedDsUri = _resolveUrlWithHeaders(dsUrl, _lastHeaders);
       _lastResolvedUri = resolvedDsUri;
       _isCurrentStreamHls = true;
+      _activeHlsAudioStreamId = audioStreamId;
       _saw702Error = false;
       _targetResumeStartMs = targetPosMs;
       _openStartedAt = DateTime.now();
@@ -1676,6 +1724,8 @@ class PlayerWebos extends PlayerBase {
       return false;
     } finally {
       _isHotSwapping = false;
+      final pendingAudioId = _pendingAudioHotSwapStreamId;
+      _pendingAudioHotSwapStreamId = null;
       if (oldTextureDisposed && _textureId == null && !_isClosed && _currentSourceId == sourceId) {
         _syncPlaybackRunningState(false, sourceId: sourceId, emitProperty: false);
         if (emitErrorOnFailure) {
@@ -1685,6 +1735,17 @@ class PlayerWebos extends PlayerBase {
             'sourceId': sourceId,
           });
         }
+      } else if (!_isClosed &&
+          _currentSourceId == sourceId &&
+          pendingAudioId != null &&
+          pendingAudioId != _activeHlsAudioStreamId) {
+        unawaited(
+          _hotSwapToDirectStream(
+            currentSourcePositionMs,
+            audioStreamIdOverride: pendingAudioId,
+            markUnseekable: false,
+          ),
+        );
       }
     }
   }
@@ -1793,6 +1854,10 @@ class PlayerWebos extends PlayerBase {
   Future<void> selectAudioTrack(AudioTrack track) async {
     if (_isClosed) return;
     updateSelectedAudioTrack(track.id);
+    final streamId = _audioIdToStreamId[track.id];
+    final registry = WebosDirectStreamFallbackRegistry.instance;
+    final hasDirectStream = streamId != null && registry.hasSessionFor(_lastResolvedUri);
+    if (hasDirectStream) registry.activeAudioStreamId = streamId;
     final native = _native;
     if (native != null) {
       final index = _audioIdToStreamIndex[track.id];
@@ -1800,6 +1865,20 @@ class PlayerWebos extends PlayerBase {
       if (index != null) await native.setAudioStream(index);
       return;
     }
+    final meta = _audioIdToMeta[track.id];
+    final needsDirectStream = _isCurrentStreamHls
+        ? _isHotSwapping || streamId != _activeHlsAudioStreamId
+        : _isWebosUnsupportedAudio(meta?.codec ?? track.codec, meta?.title ?? track.title);
+    if (hasDirectStream && needsDirectStream) {
+      appLogger.i('[WebOS-Audio] Switching to Direct Stream audio streamId=$streamId (${meta?.codec}, ${meta?.title})');
+      final swapped = await _hotSwapToDirectStream(
+        currentSourcePositionMs,
+        audioStreamIdOverride: streamId,
+        markUnseekable: false,
+      );
+      if (swapped) return;
+    }
+    if (hasDirectStream && _isCurrentStreamHls) return;
     final texId = _textureId;
     final orderIdx = _audioIdToOrderIndex[track.id];
     if (texId != null && orderIdx != null) {

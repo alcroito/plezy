@@ -3758,26 +3758,32 @@ class PlexClient
       final audioPreset = options.audioQualityPreset ?? AudioQualityPreset.original;
       if (!isTrack) {
         final rawMkvUrl = _trackStreamUrl(data.videoUrl, options);
+        final defaultAudioId = carriedAudioTrack == null
+            ? _resolveAudioStreamId(options.selectedAudioStreamId, data.mediaInfo)
+            : carriedAudioStreamId;
+        var directStreamRequests = 0;
         WebosDirectStreamFallbackRegistry.instance.registerActiveSession(
           ratingKey: options.metadata.id,
           rawMkvUrl: rawMkvUrl,
           headers: config.token != null ? {'X-Plex-Token': config.token!} : null,
-          buildDirectStreamUrl: () async {
-            final resolvedAudioId = carriedAudioTrack == null
-                ? _resolveAudioStreamId(options.selectedAudioStreamId, data.mediaInfo)
-                : carriedAudioStreamId;
+          initialAudioStreamId: defaultAudioId,
+          buildDirectStreamUrl: (audioStreamId) async {
             final requestedSubtitleTrack = _resolveTranscodeSubtitleTrack(
               data.mediaInfo,
               options.preferredSubtitleTrack,
             );
+            // A new id per request, so a changed audio stream is not served from the running transcode.
+            final suffix = '${DateTime.now().millisecondsSinceEpoch}-${++directStreamRequests}';
             final res = await buildTranscodeStartPath(
               ratingKey: options.metadata.id,
               mediaIndex: data.selectedMediaIndex,
               partIndex: data.selectedPartIndex,
               preset: options.qualityPreset,
-              sessionIdentifier: options.sessionIdentifier ?? 'webos-ds-sess-${DateTime.now().millisecondsSinceEpoch}',
-              transcodeSessionId: options.transcodeSessionId ?? 'webos-ds-trans-${DateTime.now().millisecondsSinceEpoch}',
-              audioStreamId: resolvedAudioId,
+              sessionIdentifier: options.sessionIdentifier ?? 'webos-ds-sess-$suffix',
+              transcodeSessionId: directStreamRequests == 1 && options.transcodeSessionId != null
+                  ? options.transcodeSessionId!
+                  : 'webos-ds-trans-$suffix',
+              audioStreamId: audioStreamId ?? defaultAudioId,
               selectedSubtitleTrack: requestedSubtitleTrack,
               partId: data.mediaInfo?.partId,
               withholdDirectPlay: true,
@@ -3939,11 +3945,18 @@ class PlexClient
     }
     final audioTracks = data.mediaInfo?.audioTracks ?? const <MediaAudioTrack>[];
     if (audioTracks.isNotEmpty) {
-      final selectedAudio = audioTracks.where((a) => a.selected).firstOrNull ?? audioTracks.first;
-      if (_isWebosUnsupportedAudioCodec(selectedAudio.codec) ||
-          _isWebosUnsupportedAudioCodec(selectedAudio.displayTitle)) {
+      final carriedAudioTrack = options.selectedAudioStreamId == null ? options.preferredAudioTrack : null;
+      final targetAudioId = carriedAudioTrack == null
+          ? _resolveAudioStreamId(options.selectedAudioStreamId, data.mediaInfo)
+          : findSourceAudioTrackForIntent(carriedAudioTrack, audioTracks)?.id;
+      final targetAudio =
+          audioTracks.where((a) => a.id == targetAudioId).firstOrNull ??
+          audioTracks.where((a) => a.selected).firstOrNull ??
+          audioTracks.first;
+      if (_isWebosUnsupportedAudioCodec(targetAudio.codec) ||
+          _isWebosUnsupportedAudioCodec(targetAudio.displayTitle)) {
         appLogger.i(
-          '[WebOS-Audio] Audio codec "${selectedAudio.codec}" (${selectedAudio.displayTitle}) is unsupported by webOS NDL Direct Play; using Direct Stream (Video Copy + AAC Audio)',
+          '[WebOS-Audio] Audio codec "${targetAudio.codec}" (${targetAudio.displayTitle}) is unsupported by webOS NDL Direct Play; using Direct Stream (Video Copy + AAC Audio)',
         );
         return true;
       }

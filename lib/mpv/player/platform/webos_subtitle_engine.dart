@@ -50,7 +50,8 @@ class WebosDirectStreamFallbackRegistry {
   String? activeRatingKey;
   String? lastRawMkvUrl;
   Map<String, String>? lastHeaders;
-  Future<String?> Function()? _buildDirectStreamUrlCallback;
+  int? activeAudioStreamId;
+  Future<String?> Function(int? audioStreamId)? _buildDirectStreamUrlCallback;
 
   /// Earlier builds stored the list here permanently.
   static final File _legacyCacheFile = File(
@@ -86,6 +87,7 @@ class WebosDirectStreamFallbackRegistry {
     activeRatingKey = null;
     lastRawMkvUrl = null;
     lastHeaders = null;
+    activeAudioStreamId = null;
     _buildDirectStreamUrlCallback = null;
   }
 
@@ -93,11 +95,13 @@ class WebosDirectStreamFallbackRegistry {
     required String ratingKey,
     required String? rawMkvUrl,
     required Map<String, String>? headers,
-    required Future<String?> Function() buildDirectStreamUrl,
+    required Future<String?> Function(int? audioStreamId) buildDirectStreamUrl,
+    int? initialAudioStreamId,
   }) {
     activeRatingKey = ratingKey;
     lastRawMkvUrl = rawMkvUrl;
     lastHeaders = headers;
+    activeAudioStreamId = initialAudioStreamId;
     _buildDirectStreamUrlCallback = buildDirectStreamUrl;
   }
 
@@ -115,12 +119,22 @@ class WebosDirectStreamFallbackRegistry {
     }
   }
 
-  Future<String?> obtainDirectStreamUrl() async {
-    markActiveSessionUnseekable();
+  /// Whether the registered session is on the same server as [uri]. Only Plex registers one, so it
+  /// can be left over from an earlier item when another backend plays.
+  bool hasSessionFor(String? uri) {
+    final raw = Uri.tryParse(lastRawMkvUrl ?? '');
+    final current = Uri.tryParse(uri ?? '');
+    if (raw == null || current == null || raw.host.isEmpty) return false;
+    return raw.scheme == current.scheme && raw.host == current.host && raw.port == current.port;
+  }
+
+  Future<String?> obtainDirectStreamUrl({int? audioStreamId, bool markUnseekable = true}) async {
+    if (markUnseekable) markActiveSessionUnseekable();
+    if (audioStreamId != null) activeAudioStreamId = audioStreamId;
     final cb = _buildDirectStreamUrlCallback;
     if (cb == null) return null;
     try {
-      return await cb();
+      return await cb(activeAudioStreamId);
     } catch (e, st) {
       appLogger.e('[WebOS-DirectStream] Failed to build fallback Direct Stream URL: $e', error: e, stackTrace: st);
       return null;
