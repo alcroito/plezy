@@ -558,6 +558,33 @@ void main() {
       expect(cues.single.clip!.vectorPath!.rawPath.getBounds(), const Rect.fromLTRB(0, 0, 9, 9));
     });
 
+    test('lines that are already over are parsed after the ones on screen', () => real(() async {
+      final server = await serve();
+      server.subtitles = (request, from) async {
+        request.response.write('$_header${_line(50, 'over')}${_line(55, 'over too')}${_line(60, 'now')}${_line(65, 'next')}');
+        await request.response.flush();
+        await Completer<void>().future;
+      };
+      final steps = <List<String>>[];
+      late final WebosServerSubtitleStream stream;
+      stream = WebosServerSubtitleStream.open(
+        startUrl: '${server.origin}$_start?session=s1',
+        trackId: 's_1',
+        streamId: 1,
+        startMs: 60000,
+        positionMs: () => 60500,
+        durationMs: () => 0,
+        onCues: () => steps.add([for (final c in stream.cues) c.text]),
+        onUnavailable: (_) {},
+      );
+      addTearDown(stream.dispose);
+      await until(() => steps.length == 2, 'both parts');
+      expect(steps, [
+        ['now', 'next'],
+        ['over', 'over too', 'now', 'next'],
+      ]);
+    }));
+
     test('a seek asks again only outside the part already received', () => real(() async {
       final server = await serve();
       server.subtitles = (request, from) async {

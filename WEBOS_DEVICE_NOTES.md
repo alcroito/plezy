@@ -887,13 +887,17 @@ paused, playback resumes after 1.2 s; the log line `resumes after` says which ca
 stays on screen until LG reports a new position for this seek (12 s limit), and subtitles are hidden.
 While paused LG's position does not change, so the stuck check does not count that time.
 
-**Heavy karaoke**: the opening of that title shows up to 359 cues at once, nearly all of them animating
-their own colour, outline or blur. Frames took up to 0.58 s to rasterize and 0.08 s to build, and parsing
-the text blocked the app for 0.3 to 0.8 s at a time. Text over 24 kB is now parsed in an isolate; `Path`
-objects are built on first use because isolates cannot create them. With more than 40 visible cues (until
-20 or fewer) Plezy draws each cue into an image (1080p, at most 64 MB in total), moves and fades that
-image 25 times per second, and redraws its look only every 80 ms, up to 640 ms while frames are slow.
-The log lines `Heavy scene` and `N slow frames` show an example cue and the current interval.
+**Heavy karaoke**: the opening of that title shows up to 359 cues at once, 2.5 kB of text each. The logged
+example animates only colour and transparency. With one widget, fade layer and image per cue, frames took
+up to 0.8 s to rasterize and 0.12 s to build. With more than 40 visible cues (until 20 or fewer),
+`webos_karaoke_painter.dart` draws all positioned cues onto one canvas: outline, shadow and fill of a
+text are drawn once in white, shared by all cues with the same look (48 MB, unused ones dropped first),
+and tinted, faded and placed 25 times per second. Animated sizes, outlines and blur are rounded to steps.
+Shapes are prepared up to 2.5 s ahead. Cues it does not support (no `\pos` or `\move`, box style, more than
+12 spans) are drawn as before, with images whose look is refreshed every 80 to 640 ms.
+Text over 24 kB is parsed in an isolate; `Path` objects are built on first use because isolates cannot
+create them. ether starts 10 s before the requested time; lines that are already over are parsed last.
+The log lines `Heavy scene` and `N slow frames` show what the scene consists of and the frame times.
 
 **Stream limit**: ether counts Plezy's video, its file reader and the subtitle session as separate
 streams. With the default of 2 per viewer the session is refused ("Too many streams") and Plezy reads

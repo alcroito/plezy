@@ -45,7 +45,12 @@ void main() {
     return data!.buffer.asUint8List();
   }))!;
 
-  setUp(() => WebosSubtitleClock.instance.notifySeek(1000));
+  // These images remain for cues that cannot be drawn together.
+  setUp(() {
+    WebosSubtitleClock.instance.notifySeek(1000);
+    WebosSubtitleOverlay.drawKaraokeTogether = false;
+  });
+  tearDown(() => WebosSubtitleOverlay.drawKaraokeTogether = true);
 
   testWidgets('a reused image looks like the direct drawing, glow included', (tester) async {
     Widget block(bool enabled) => Center(

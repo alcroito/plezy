@@ -136,7 +136,8 @@ class WebosServerSubtitleStream {
   bool _inEvents = false;
   bool _firstFlush = true;
   final StringBuffer _header = StringBuffer();
-  final List<String> _pending = [];
+  final List<({String line, int startMs, int endMs, int readOrder})> _pending = [];
+  int? _firstLineMs;
   Future<void>? _parsing;
 
   /// Larger scripts are parsed in another isolate; karaoke otherwise blocks the app for up to 0.8 s.
@@ -199,6 +200,7 @@ class WebosServerSubtitleStream {
     _inEvents = false;
     _complete = false;
     _firstFlush = true;
+    _firstLineMs = null;
     _lateFlushes = 0;
     _sinceStart
       ..reset()
@@ -225,7 +227,9 @@ class WebosServerSubtitleStream {
           if (gen != _generation) return;
           if (_inEvents) {
             if (line.startsWith('Dialogue:')) {
-              _pending.add(line);
+              final (startMs, endMs) = lineTimes(line);
+              _firstLineMs ??= startMs;
+              _pending.add((line: line, startMs: startMs, endMs: endMs, readOrder: _readOrder++));
               // Parsing includes the header, so lines are collected first.
               _flushTimer ??= Timer(const Duration(milliseconds: 150), () => _flush(gen));
             } else if (line.startsWith('Format:')) {
@@ -277,27 +281,52 @@ class WebosServerSubtitleStream {
     return _parsing = parsing;
   }
 
+  static final _lineTimesRe = RegExp(r'^[^,]*,\s*(\d+):(\d+):(\d+)[.:](\d+)\s*,\s*(\d+):(\d+):(\d+)[.:](\d+)');
+
+  /// Start and end of a `Dialogue:` line; an unreadable one counts as needed at any time.
+  @visibleForTesting
+  static (int, int) lineTimes(String line) {
+    final m = _lineTimesRe.firstMatch(line);
+    if (m == null) return (0, 1 << 40);
+    int at(int g) =>
+        ((int.parse(m[g]!) * 60 + int.parse(m[g + 1]!)) * 60 + int.parse(m[g + 2]!)) * 1000 +
+        int.parse(m[g + 3]!.padRight(3, '0').substring(0, 3));
+    return (at(1), at(5));
+  }
+
   Future<void> _parsePending(int gen) async {
     while (gen == _generation && _pending.isNotEmpty) {
+      // The server starts 10 s early. Lines that are already over wait, so the picture's come first.
+      final nowMs = _positionMs();
+      final needed = _pending.indexWhere((l) => l.endMs > nowMs);
+      final from = math.max(0, needed);
+      // Enough is ready, so the rest leaves the TV's two cores to playback and drawing.
+      final ahead = needed < 0 || _pending[from].startMs > nowMs + 10000;
       var count = 0;
       var length = 0;
-      while (count < _pending.length && (count == 0 || length < _maxParseLength)) {
-        length += _pending[count++].length;
+      final limit = ahead ? _maxParseLength ~/ 4 : _maxParseLength;
+      while (from + count < _pending.length &&
+          (count == 0 ||
+              (length < limit && _pending[from + count].readOrder == _pending[from].readOrder + count))) {
+        length += _pending[from + count++].line.length;
       }
-      final script = '$_header${_pending.take(count).join('\n')}';
-      _pending.removeRange(0, count);
-      final readOrder = _readOrder;
-      _readOrder += count;
+      final lines = _pending.sublist(from, from + count);
+      _pending.removeRange(from, from + count);
+      final script = '$_header${lines.map((l) => l.line).join('\n')}';
+      final readOrder = lines.first.readOrder;
       final parsing = Stopwatch()..start();
       final added = length <= inlineParseLimit ? _parse(script, readOrder) : await _parseInIsolate(script, readOrder);
       if (gen != _generation) return;
-      if (parsing.elapsedMilliseconds >= 50) {
+      if (parsing.elapsedMilliseconds >= 50 && !ahead) {
         appLogger.i(
           '[WebOS-Sub] Parsed $count server lines (${length ~/ 1024} kB) in ${parsing.elapsedMilliseconds}ms, '
-          'up to ${added.lastOrNull?.startMs}ms, playback at ${_positionMs()}ms',
+          '${added.firstOrNull?.startMs}-${added.lastOrNull?.startMs}ms, playback at ${_positionMs()}ms',
         );
       }
-      _add(added);
+      _add(added, checkLate: needed >= 0);
+      if (ahead && gen == _generation && length > inlineParseLimit) {
+        await Future<void>.delayed(parsing.elapsed);
+      }
     }
   }
 
@@ -311,11 +340,12 @@ class WebosServerSubtitleStream {
   @visibleForTesting
   static Future<List<WebosSubtitleCue>> debugParseInIsolate(String script) => _parseInIsolate(script, 0);
 
-  void _add(List<WebosSubtitleCue> added) {
+  void _add(List<WebosSubtitleCue> added, {bool checkLate = true}) {
     if (added.isEmpty) return;
     if (_firstFlush) {
       _firstFlush = false;
-      cues.removeWhere((c) => c.startMs >= added.first.startMs);
+      final fromMs = math.min(_firstLineMs ?? added.first.startMs, added.first.startMs);
+      cues.removeWhere((c) => c.startMs >= fromMs);
       appLogger.i(
         '[WebOS-Sub] First ${added.length} server cues after ${_sinceStart.elapsedMilliseconds}ms, '
         '${added.first.startMs}-${added.last.startMs}ms',
@@ -329,7 +359,7 @@ class WebosServerSubtitleStream {
       _failures = 0;
     }
     final nowMs = _positionMs();
-    final late = _sinceStart.elapsed > const Duration(seconds: 15) && added.last.startMs < nowMs - 2000;
+    final late = checkLate && _sinceStart.elapsed > const Duration(seconds: 15) && added.last.startMs < nowMs - 2000;
     _lateFlushes = late ? _lateFlushes + 1 : 0;
     if (_lateFlushes >= 3) {
       _stop();

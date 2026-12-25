@@ -12,6 +12,8 @@ import 'package:flutter/scheduler.dart';
 
 import '../../../utils/app_logger.dart';
 
+part 'webos_karaoke_painter.dart';
+
 /// High-precision monotonic subtitle clock.
 /// Runs freely on the system monotonic crystal during normal playback so 24fps frame-by-frame
 /// ASS sequences never suffer from NDL_media 1-second quantization jitter.
@@ -4888,26 +4890,31 @@ class _AssVectorDrawingPainter extends CustomPainter {
 /// the end is clamped/bridged to that successor's start (no early `break`, nearest wins).
 @visibleForTesting
 List<int> computeWebosEffectiveEndMs(List<WebosSubtitleCue> rawCues) {
-  final result = List<int>.filled(rawCues.length, 0);
-  for (int i = 0; i < rawCues.length; i++) {
-    final c = rawCues[i];
-    int? nearestSuccessorStartMs;
-    for (int j = 0; j < rawCues.length; j++) {
-      if (i == j) continue;
-      final next = rawCues[j];
-      if (next.layer == c.layer &&
-          next.alignment == c.alignment &&
-          next.startMs > c.startMs &&
-          next.startMs >= c.endMs - 12 &&
-          next.startMs <= c.endMs + 18) {
-        if (nearestSuccessorStartMs == null || next.startMs < nearestSuccessorStartMs) {
-          nearestSuccessorStartMs = next.startMs;
-        }
-      }
-    }
-    result[i] = nearestSuccessorStartMs ?? c.endMs;
+  final startsByLine = <(int, int), List<int>>{};
+  for (final c in rawCues) {
+    (startsByLine[(c.layer, c.alignment)] ??= []).add(c.startMs);
   }
-  return result;
+  for (final starts in startsByLine.values) {
+    starts.sort();
+  }
+  return [
+    for (final c in rawCues)
+      () {
+        final starts = startsByLine[(c.layer, c.alignment)]!;
+        final from = math.max(c.startMs + 1, c.endMs - 12);
+        var low = 0;
+        var high = starts.length;
+        while (low < high) {
+          final mid = (low + high) >> 1;
+          if (starts[mid] < from) {
+            low = mid + 1;
+          } else {
+            high = mid;
+          }
+        }
+        return low < starts.length && starts[low] <= c.endMs + 18 ? starts[low] : c.endMs;
+      }(),
+  ];
 }
 
 /// Cues visible at [nowMs], given the output of [computeWebosEffectiveEndMs].
@@ -4962,6 +4969,25 @@ class WebosAssResolvedSpan {
     required this.shadowBlurRadius,
     required this.shadowColor,
   });
+
+  WebosAssResolvedSpan _tinted({required bool fill, required bool stroke, required bool shadow}) =>
+      WebosAssResolvedSpan(
+        text: text,
+        fontFamily: fontFamily,
+        fontSize: fontSize,
+        fontWeight: fontWeight,
+        fontStyle: fontStyle,
+        letterSpacing: letterSpacing,
+        decoration: decoration,
+        height: height,
+        fillColor: fill ? Colors.white : Colors.transparent,
+        outlineColor: stroke ? Colors.white : Colors.transparent,
+        strokeWidth: strokeWidth,
+        blurSigma: blurSigma,
+        shadowOffset: shadow ? shadowOffset : null,
+        shadowBlurRadius: shadowBlurRadius,
+        shadowColor: shadow ? Colors.white : null,
+      );
 
   bool layoutEquals(WebosAssResolvedSpan other) =>
       text == other.text &&
@@ -6148,6 +6174,10 @@ class WebosSubtitleOverlay extends StatefulWidget {
   @visibleForTesting
   static bool debugBoundaryTimerActive = false;
 
+  /// Test-only switch to compare with drawing each cue as its own widget.
+  @visibleForTesting
+  static bool drawKaraokeTogether = true;
+
   final ValueListenable<List<WebosSubtitleCue>> activeCues;
   final ValueListenable<WebosSubtitleStyleConfig> styleConfig;
   final int Function()? getCurrentPositionMs;
@@ -6172,6 +6202,8 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
   Timer? _boundaryTimer;
   final Map<WebosSubtitleCue, DateTime> _cueFirstSeenAt = {};
   final ValueNotifier<int> _animTickNotifier = ValueNotifier<int>(0);
+  late final _KaraokeRenderer _karaoke = _KaraokeRenderer(this);
+  int _batchedCues = 0;
   final Map<WebosSubtitleCue, int> _lastTickElapsedByCue = {};
   List<WebosSubtitleCue> _lastVisibleSnapshot = const [];
   List<bool> _visiblePgsReady = const [];
@@ -6241,6 +6273,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
     _vsyncTicker?.dispose();
     _animTickNotifier.dispose();
+    _karaoke.dispose();
     super.dispose();
   }
 
@@ -6274,7 +6307,10 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
         });
       final visible = _visibleSorted.toSet();
       _lastTickElapsedByCue.removeWhere((k, _) => !visible.contains(k));
-      if (becameHeavy) _logHeavySample();
+      if (becameHeavy) {
+        _sinceHeavyLog.reset();
+        _logHeavySample();
+      }
     }
     return changed;
   }
@@ -6346,34 +6382,58 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
         'clip=${cue.clip != null}/${cue.clip?.vectorPath != null}, size=${sp.fontSize}, blur=${sp.blur}, '
         'border=${sp.outlineX}, ${cue.endMs - cue.startMs}ms, animates '
         '${[if (any((t) => t.primaryRgb ?? t.outlineRgb ?? t.shadowRgb)) 'colour', if (any((t) => t.alpha1 ?? t.alpha3 ?? t.alpha4)) 'alpha', if (any((t) => t.blur)) 'blur', if (any((t) => t.outlineX ?? t.outlineY)) 'border', if (any((t) => t.fontSize ?? t.letterSpacing)) 'size', if (any((t) => t.scaleX ?? t.scaleY)) 'scale', if (any((t) => t.rotationX ?? t.rotationY ?? t.rotationZ)) 'rotation', if (any((t) => t.clipRect)) 'clip'].join('+')}';
-    appLogger.i('[WebOS-Sub] Heavy scene with ${_visibleSorted.length} cues, for example: $_loggedHeavySample');
+    int count(bool Function(WebosSubtitleCue) test) => _visibleSorted.where(test).length;
+    appLogger.i(
+      '[WebOS-Sub] Heavy scene with ${_visibleSorted.length} cues: ${count((c) => c.hasVectorDrawing)} drawings, '
+      '${count((c) => c.clip?.vectorPath != null)} shape clips, ${count((c) => c.clip?.rect != null)} box clips, '
+      '${count((c) => c.spans.length > 1)} with several spans, ${count((c) => !_karaoke.supports(c))} drawn alone, '
+      'for example: $_loggedHeavySample',
+    );
   }
 
   int _slowFrames = 0;
   int _worstBuildMs = 0;
   int _worstRasterMs = 0;
   int _mostCues = 0;
+  int _heavyFrames = 0;
+  int _heavyBuildUs = 0;
+  int _heavyRasterUs = 0;
+  final Stopwatch _sinceHeavyLog = Stopwatch()..start();
   final Stopwatch _sinceSlowFrameLog = Stopwatch()..start();
 
   /// Logs how long frames with visible subtitles take, at most every 5 s and only when some are slow.
   void _onFrameTimings(List<FrameTiming> timings) {
     if (_visibleSorted.isEmpty && _slowFrames == 0) return;
     for (final t in timings) {
-      if (_heavyScene) _adaptContentInterval(t);
+      if (_heavyScene) {
+        _adaptContentInterval(t);
+        _heavyFrames++;
+        _heavyBuildUs += t.buildDuration.inMicroseconds;
+        _heavyRasterUs += t.rasterDuration.inMicroseconds;
+      }
       if (t.buildDuration.inMilliseconds + t.rasterDuration.inMilliseconds < 80) continue;
       _slowFrames++;
       _worstBuildMs = math.max(_worstBuildMs, t.buildDuration.inMilliseconds);
       _worstRasterMs = math.max(_worstRasterMs, t.rasterDuration.inMilliseconds);
       _mostCues = math.max(_mostCues, _visibleSorted.length);
     }
+    if (_heavyFrames >= 100 || (_heavyFrames > 0 && !_heavyScene)) {
+      appLogger.i(
+        '[WebOS-Sub] Heavy scene, $_heavyFrames frames in ${_sinceHeavyLog.elapsedMilliseconds}ms: average '
+        '${_heavyBuildUs ~/ _heavyFrames / 1000}ms build, ${_heavyRasterUs ~/ _heavyFrames / 1000}ms raster',
+      );
+      _heavyFrames = _heavyBuildUs = _heavyRasterUs = 0;
+      _sinceHeavyLog.reset();
+    }
     if (_slowFrames == 0 || _sinceSlowFrameLog.elapsedMilliseconds < 5000) return;
     appLogger.i(
       '[WebOS-Sub] $_slowFrames slow frames, up to ${_worstBuildMs}ms build and ${_worstRasterMs}ms raster, '
       '$_mostCues cues visible (now ${_visibleSorted.length}, '
-      '${_visibleSorted.where((c) => c.animTier == WebosCueAnimTier.contentAnimated).length} redrawn every $_contentIntervalMs ms, '
-      '${WebosReusedCueImage.imageCount} reused, ${WebosReusedCueImage.totalBytes >> 20} MB)',
+      '$_batchedCues drawn together in up to ${_karaoke.worstPaintMs}ms, ${_karaoke.shapes.length} shapes, '
+      '${_KaraokeShapes.totalBytes >> 20} MB)',
     );
     _slowFrames = _worstBuildMs = _worstRasterMs = _mostCues = 0;
+    _karaoke.worstPaintMs = 0;
     _sinceSlowFrameLog.reset();
   }
 
@@ -6408,6 +6468,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     WebosSubtitleOverlay.debugBoundaryTimerActive = false;
     if (!mounted) return;
     _syncOverlayToPlayhead();
+    if (_heavyScene) _prepareKaraoke();
   }
 
   void _updateScheduling(int? nowMs) {
@@ -6521,6 +6582,13 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     _updateScheduling(nowMs);
   }
 
+  void _prepareKaraoke() {
+    final cues = widget.activeCues.value;
+    if (cues.length <= 40 || !WebosSubtitleOverlay.drawKaraokeTogether) return;
+    final nowMs = _resolveSmoothPlayheadMs();
+    if (nowMs != null) _karaoke.prepare(cues, nowMs);
+  }
+
   void _onVsyncTick(Duration _) {
     if (!mounted) return;
     WebosSubtitleOverlay.debugVsyncTickCount++;
@@ -6530,11 +6598,14 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
   void _onActiveCuesChanged() {
     final cues = widget.activeCues.value;
     final now = DateTime.now();
-    _cueFirstSeenAt.removeWhere((k, _) => !cues.contains(k));
+    final current = cues.toSet();
+    _cueFirstSeenAt.removeWhere((k, _) => !current.contains(k));
+    _karaoke.retain(cues);
     for (final c in cues) {
       _cueFirstSeenAt.putIfAbsent(c, () => now);
     }
     _syncOverlayToPlayhead();
+    _prepareKaraoke();
   }
 
   int? _resolveSmoothPlayheadMs() {
@@ -6557,13 +6628,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
   int _resolveCurrentElapsedMsForCue(WebosSubtitleCue cue) =>
       _resolveElapsedMsForCue(cue, _resolveSmoothPlayheadMs());
 
-  static Widget _wrapPositionedCue({
-    required WebosSubtitleCue cue,
-    required Widget child,
-    required double screenW,
-    required double screenH,
-    required int elapsedMs,
-  }) {
+  static Offset _screenPosition(WebosSubtitleCue cue, double screenW, double screenH, int elapsedMs) {
     final hasMove = cue.moveX1 != null &&
         cue.moveY1 != null &&
         cue.moveX2 != null &&
@@ -6583,8 +6648,17 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       py = cue.moveY1! + (cue.moveY2! - cue.moveY1!) * frac;
     }
 
-    final screenX = (px / rx) * screenW;
-    final screenY = (py / ry) * screenH;
+    return Offset((px / rx) * screenW, (py / ry) * screenH);
+  }
+
+  static Widget _wrapPositionedCue({
+    required WebosSubtitleCue cue,
+    required Widget child,
+    required double screenW,
+    required double screenH,
+    required int elapsedMs,
+  }) {
+    final position = _screenPosition(cue, screenW, screenH, elapsedMs);
     final anchorOffset = _anchorTranslationFor(cue.alignment, isAssPositioned: cue.isAss);
 
     // Keep \pos/\move inside an unconstrained Stack + Positioned so positioned lines never wrap.
@@ -6592,8 +6666,8 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       clipBehavior: Clip.none,
       children: [
         Positioned(
-          left: screenX,
-          top: screenY,
+          left: position.dx,
+          top: position.dy,
           child: FractionalTranslation(
             translation: anchorOffset,
             child: child,
@@ -6603,42 +6677,34 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     );
   }
 
-  static Widget _maybeWrapWithAssScreenClipStatic({
-    required Widget child,
-    required WebosSubtitleCue cue,
-    required double screenW,
-    required double screenH,
-    required int elapsedMs,
-  }) {
-    final baseClip = cue.clip;
-    final hasAnimatedClip = cue.cueTransforms.any((t) => t.clipRect != null);
-    if (baseClip == null && !hasAnimatedClip) return child;
+  static _AssScreenSpaceClipper _screenVectorClip(
+    WebosAssClip clip,
+    WebosSubtitleCue cue,
+    double screenW,
+    double screenH,
+  ) {
+    final sx = screenW / (cue.playResX > 0 ? cue.playResX : 1920);
+    final sy = screenH / (cue.playResY > 0 ? cue.playResY : 1080);
+    final scaleShift = 1 << (clip.vectorScale - 1).clamp(0, 6);
+    final vx = sx / scaleShift;
+    final vy = sy / scaleShift;
+    final matrix = Float64List.fromList([
+      vx, 0.0, 0.0, 0.0,
+      0.0, vy, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+    ]);
+    final screenVecPath = clip.vectorPath!.rawPath.transform(matrix);
+    return _AssScreenSpaceClipper(clipVectorPath: screenVecPath, inverse: clip.inverse);
+  }
 
+  static (Rect, bool) _screenRectClip(WebosSubtitleCue cue, double screenW, double screenH, int elapsedMs) {
+    final baseClip = cue.clip;
     final rx = (cue.playResX > 0 ? cue.playResX : 1920).toDouble();
     final ry = (cue.playResY > 0 ? cue.playResY : 1080).toDouble();
     final sx = screenW / rx;
     final sy = screenH / ry;
     final totalDur = (cue.endMs - cue.startMs).clamp(1, 3600000);
-
-    if (baseClip?.vectorPath != null) {
-      final scaleShift = 1 << (baseClip!.vectorScale - 1).clamp(0, 6);
-      final vx = sx / scaleShift;
-      final vy = sy / scaleShift;
-      final matrix = Float64List.fromList([
-        vx, 0.0, 0.0, 0.0,
-        0.0, vy, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-      ]);
-      final screenVecPath = baseClip.vectorPath!.rawPath.transform(matrix);
-      return ClipPath(
-        clipper: _AssScreenSpaceClipper(
-          clipVectorPath: screenVecPath,
-          inverse: baseClip.inverse,
-        ),
-        child: child,
-      );
-    }
 
     // If a \t(\clip(...)) is animated without an initial \clip(), start from the full PlayRes canvas
     Rect curRect = baseClip?.rect ?? Rect.fromLTWH(0.0, 0.0, rx, ry);
@@ -6671,12 +6737,24 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       curRect.right * sx,
       curRect.bottom * sy,
     );
+    return (screenRect, inverse);
+  }
 
+  static Widget _maybeWrapWithAssScreenClipStatic({
+    required Widget child,
+    required WebosSubtitleCue cue,
+    required double screenW,
+    required double screenH,
+    required int elapsedMs,
+  }) {
+    final baseClip = cue.clip;
+    if (baseClip?.vectorPath != null) {
+      return ClipPath(clipper: _screenVectorClip(baseClip!, cue, screenW, screenH), child: child);
+    }
+    if (baseClip == null && !cue.cueTransforms.any((t) => t.clipRect != null)) return child;
+    final (rect, inverse) = _screenRectClip(cue, screenW, screenH, elapsedMs);
     return ClipPath(
-      clipper: _AssScreenSpaceClipper(
-        clipRect: screenRect,
-        inverse: inverse,
-      ),
+      clipper: _AssScreenSpaceClipper(clipRect: rect, inverse: inverse),
       child: child,
     );
   }
@@ -6842,19 +6920,42 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
             // which call setState; no nested ValueListenableBuilders are needed here.
             final cfg = widget.styleConfig.value;
             final visibleCues = _visibleSorted;
+            _karaoke.configure(Size(screenW, screenH));
+            _batchedCues = 0;
             if (visibleCues.isEmpty) return const SizedBox.shrink();
 
             final smoothNowMs = _resolveSmoothPlayheadMs();
             final positionedWidgets = <Widget>[];
             final alignedGroups = <int, List<WebosSubtitleCue>>{};
 
+            List<WebosSubtitleCue>? batch;
             for (final cue in visibleCues) {
+              if (_heavyScene && WebosSubtitleOverlay.drawKaraokeTogether && _karaoke.supports(cue)) {
+                _batchedCues++;
+                if (cue.isAnimated) _lastTickElapsedByCue[cue] = _resolveElapsedMsForCue(cue, smoothNowMs);
+                if (batch == null) {
+                  batch = <WebosSubtitleCue>[];
+                  positionedWidgets.add(
+                    Positioned.fill(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: _KaraokePainter(_karaoke, batch, repaint: _animTickNotifier),
+                          willChange: true,
+                        ),
+                      ),
+                    ),
+                  );
+                }
+                batch.add(cue);
+                continue;
+              }
               final hasMove = cue.moveX1 != null &&
                   cue.moveY1 != null &&
                   cue.moveX2 != null &&
                   cue.moveY2 != null;
               if (cue.isPgs) {
                 if (cue.pgsImage != null && !cue.isPgsDisposed) {
+                  batch = null;
                   final rx = cue.playResX > 0 ? cue.playResX : 1920;
                   final ry = cue.playResY > 0 ? cue.playResY : 1080;
                   final sx = screenW / rx;
@@ -6882,6 +6983,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
                   isPositioned: true,
                   wrapScreenClip: true,
                 );
+                batch = null;
                 positionedWidgets.add(
                   Positioned.fill(key: ObjectKey(cue), child: posWidget),
                 );
@@ -7197,22 +7299,23 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     return fadeMultiplier;
   }
 
+  static Matrix4? _vectorMatrix(WebosSubtitleCue cue, List<WebosAssTransform> transforms, int elapsedMs) {
+    final totalDur = (cue.endMs - cue.startMs).clamp(1, 3600000);
+    final rotZ = _evalTransformedDouble(cue.rotationZ, transforms, elapsedMs, totalDur, (t) => t.rotationZ);
+    return rotZ == 0.0 ? null : Matrix4.rotationZ(-rotZ * (math.pi / 180.0));
+  }
+
   static Widget _applyVectorTransformAndFade(
     WebosSubtitleCue cue,
     List<WebosAssTransform> drawSpanTransforms,
     Widget child,
     int elapsedMs,
   ) {
-    final totalDur = (cue.endMs - cue.startMs).clamp(1, 3600000);
     final fadeMultiplier = _evalFadeMultiplier(cue, elapsedMs);
     Widget res = child;
-    final rotZ = _evalTransformedDouble(cue.rotationZ, drawSpanTransforms, elapsedMs, totalDur, (t) => t.rotationZ);
-    if (rotZ != 0.0) {
-      res = Transform.rotate(
-        angle: -rotZ * (math.pi / 180.0),
-        alignment: _flutterAlignmentFor(cue.alignment),
-        child: res,
-      );
+    final matrix = _vectorMatrix(cue, drawSpanTransforms, elapsedMs);
+    if (matrix != null) {
+      res = Transform(transform: matrix, alignment: _flutterAlignmentFor(cue.alignment), child: res);
     }
     if (fadeMultiplier < 0.999) {
       res = Opacity(opacity: fadeMultiplier.clamp(0.0, 1.0), child: res);
@@ -7220,13 +7323,8 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     return res;
   }
 
-  static Widget _applyCueTransformAndFade(
-    WebosSubtitleCue cue,
-    Widget child,
-    int elapsedMs,
-  ) {
+  static Matrix4? _cueMatrix(WebosSubtitleCue cue, int elapsedMs) {
     final totalDur = (cue.endMs - cue.startMs).clamp(1, 3600000);
-    final fadeMultiplier = _evalFadeMultiplier(cue, elapsedMs);
     final effectiveSpans = cue.spans.isNotEmpty ? cue.spans : [WebosAssSpan(text: cue.text)];
     final firstTransforms = cue.cueTransforms.isNotEmpty
         ? cue.cueTransforms
@@ -7240,45 +7338,52 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     final dynShearX = _evalTransformedDouble(cue.shearX, firstTransforms, elapsedMs, totalDur, (t) => t.shearX);
     final dynShearY = _evalTransformedDouble(cue.shearY, firstTransforms, elapsedMs, totalDur, (t) => t.shearY);
 
-    Widget result = child;
-    if (dynScaleX != 1.0 ||
-        dynScaleY != 1.0 ||
-        dynShearX != 0.0 ||
-        dynShearY != 0.0 ||
-        dynRotX != 0.0 ||
-        dynRotY != 0.0 ||
-        dynRotZ != 0.0) {
-      final mat = Matrix4.identity();
-      if (dynRotX != 0.0 || dynRotY != 0.0) {
-        // libass camera distance is 2500 PlayRes units -> ~0.00045 perspective entry
-        mat.setEntry(3, 2, 0.00045);
-      }
-      // libass 3D rotation order: Ry(fry) * Rx(-frx) * Rz(-frz)
-      // Rotating around Y before X keeps horizontal text lines level instead of tilting diagonally!
-      if (dynRotY != 0.0) mat.rotateY(dynRotY * (math.pi / 180.0));
-      if (dynRotX != 0.0) mat.rotateX(-dynRotX * (math.pi / 180.0));
-      if (dynRotZ != 0.0) mat.rotateZ(-dynRotZ * (math.pi / 180.0));
-
-      if (dynShearX != 0.0 || dynShearY != 0.0) {
-        final shearMat = Matrix4.identity();
-        shearMat.setEntry(0, 1, -dynShearX);
-        shearMat.setEntry(1, 0, -dynShearY);
-        mat.multiply(shearMat);
-      }
-      if (dynScaleX != 1.0 || dynScaleY != 1.0) {
-        mat.scale(dynScaleX, dynScaleY, 1.0);
-      }
-      result = Transform(
-        alignment: _flutterAlignmentFor(cue.alignment),
-        transform: mat,
-        child: result,
-      );
+    if (dynScaleX == 1.0 &&
+        dynScaleY == 1.0 &&
+        dynShearX == 0.0 &&
+        dynShearY == 0.0 &&
+        dynRotX == 0.0 &&
+        dynRotY == 0.0 &&
+        dynRotZ == 0.0) {
+      return null;
     }
+    final mat = Matrix4.identity();
+    if (dynRotX != 0.0 || dynRotY != 0.0) {
+      // libass camera distance is 2500 PlayRes units -> ~0.00045 perspective entry
+      mat.setEntry(3, 2, 0.00045);
+    }
+    // libass 3D rotation order: Ry(fry) * Rx(-frx) * Rz(-frz)
+    // Rotating around Y before X keeps horizontal text lines level instead of tilting diagonally!
+    if (dynRotY != 0.0) mat.rotateY(dynRotY * (math.pi / 180.0));
+    if (dynRotX != 0.0) mat.rotateX(-dynRotX * (math.pi / 180.0));
+    if (dynRotZ != 0.0) mat.rotateZ(-dynRotZ * (math.pi / 180.0));
 
+    if (dynShearX != 0.0 || dynShearY != 0.0) {
+      final shearMat = Matrix4.identity();
+      shearMat.setEntry(0, 1, -dynShearX);
+      shearMat.setEntry(1, 0, -dynShearY);
+      mat.multiply(shearMat);
+    }
+    if (dynScaleX != 1.0 || dynScaleY != 1.0) {
+      mat.scale(dynScaleX, dynScaleY, 1.0);
+    }
+    return mat;
+  }
+
+  static Widget _applyCueTransformAndFade(
+    WebosSubtitleCue cue,
+    Widget child,
+    int elapsedMs,
+  ) {
+    final fadeMultiplier = _evalFadeMultiplier(cue, elapsedMs);
+    Widget result = child;
+    final matrix = _cueMatrix(cue, elapsedMs);
+    if (matrix != null) {
+      result = Transform(alignment: _flutterAlignmentFor(cue.alignment), transform: matrix, child: result);
+    }
     if (fadeMultiplier < 0.999) {
       result = Opacity(opacity: fadeMultiplier.clamp(0.0, 1.0), child: result);
     }
-
     return result;
   }
 
