@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart'
     show BuildContext, ListenableBuilder, MouseRegion, StatelessWidget, SystemMouseCursors, Widget;
 
+import '../../utils/hidden_mouse_cursor.dart';
+
 /// Reasons that keep the video-player chrome visible and suppress auto-hide.
 enum PlayerChromeHold { pip, contentStrip, promptInteraction, scrub, pointerPress }
 
@@ -279,7 +281,7 @@ class PlayerChromeInteractionRegion extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         return MouseRegion(
-          cursor: controller.controlsVisible ? SystemMouseCursors.basic : SystemMouseCursors.none,
+          cursor: controller.controlsVisible ? SystemMouseCursors.basic : hiddenMouseCursor,
           onHover: (_) => controller.recordPointerActivity(),
           onEnter: hideOnExit ? (_) => controller.recordPointerEnter() : null,
           onExit: (_) {

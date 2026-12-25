@@ -263,6 +263,11 @@ embedder's calls reach these instead of libwayland-client's.
   proxy's `wl_interface` (each argument fits a `uintptr_t`) and passed on explicitly.
 - Dropping `set_cursor` is not needed for performance (the cursor lag in section 9 had another
   cause); it is kept so the TV's own cursor stays, following Kodi's webOS port.
+- Side effect: to hide the pointer (`SystemMouseCursors.none`) the embedder shows a 1x1 surface
+  (`wayland_cursor.cc ... hide cursor but can receive pointer event`). Probably because `set_cursor`
+  was dropped, LSM maps it as a window (`onSurfaceMapped ... surfaceItem_default`), minimizes Plezy
+  and opens the home screen. Seen when starting playback by click after the settings button.
+  Use `hiddenMouseCursor` (`lib/utils/hidden_mouse_cursor.dart`), which never hides it on webOS.
 
 Verified on the G4 (webOS 24 package):
 

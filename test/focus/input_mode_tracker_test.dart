@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plezy/focus/input_mode_tracker.dart';
+import 'package:plezy/utils/hidden_mouse_cursor.dart';
 import 'package:plezy/utils/platform_detector.dart';
 
 void main() {
@@ -73,7 +74,7 @@ void main() {
     InputModeTracker.reportNonPointerInput();
     await tester.pump();
 
-    expect(tester.widget<MouseRegion>(find.byType(MouseRegion)).cursor, SystemMouseCursors.none);
+    expect(tester.widget<MouseRegion>(find.byType(MouseRegion)).cursor, hiddenMouseCursor);
 
     await tester.tap(find.byKey(const Key('target')));
     await tester.pump();
@@ -81,6 +82,10 @@ void main() {
     expect(taps, 1);
     expect(find.byType(MouseRegion), findsNothing);
   });
+
+  test('webOS never asks the embedder to hide the pointer', () {
+    expect(hiddenMouseCursor, SystemMouseCursors.basic);
+  }, testOn: 'linux');
 
   testWidgets('non-desktop TV path has no cursor shield and remains pointer-reachable', (tester) async {
     TvDetectionService.debugSetAppleTVOverride(true);

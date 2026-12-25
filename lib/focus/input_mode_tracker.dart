@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../utils/hidden_mouse_cursor.dart';
 import '../utils/platform_detector.dart';
 import 'dpad_navigator.dart';
 import 'focus_navigation_intent.dart';
@@ -162,9 +163,9 @@ class _InputModeTrackerState extends State<InputModeTracker> {
           // Hide the desktop cursor in keyboard mode without excluding the
           // application subtree from the current pointer hit test.
           if (_mode == InputMode.keyboard)
-            const Positioned.fill(
+            Positioned.fill(
               child: MouseRegion(
-                cursor: SystemMouseCursors.none,
+                cursor: hiddenMouseCursor,
                 opaque: false,
                 hitTestBehavior: HitTestBehavior.translucent,
               ),
