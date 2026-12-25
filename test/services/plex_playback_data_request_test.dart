@@ -13,6 +13,7 @@ import 'package:plezy/media/media_kind.dart';
 import 'package:plezy/media/media_server_client.dart';
 import 'package:plezy/media/media_source_info.dart';
 import 'package:plezy/mpv/mpv.dart';
+import 'package:plezy/mpv/player/platform/webos_subtitle_engine.dart';
 import 'package:plezy/models/transcode_quality_preset.dart';
 import 'package:plezy/services/settings_service.dart';
 import 'package:plezy/services/subtitle_preference.dart';
@@ -925,6 +926,95 @@ void main() {
 
     expect(subtitles.map((sidecar) => sidecar.sourceStreamId), [402]);
     expect(subtitles.single.track.uri, 'https://plex.example.com/library/streams/402.srt?encoding=utf-8');
+  });
+
+  group('Direct Stream of an unseekable MKV', () {
+    final registry = WebosDirectStreamFallbackRegistry.instance;
+
+    Future<(PlaybackInitializationResult, String?)> openWithSubtitle(String codec) async {
+      registry.debugReset();
+      addTearDown(registry.debugReset);
+      registry.registerActiveSession(
+        ratingKey: '42',
+        rawMkvUrl: null,
+        headers: null,
+        buildDirectStreamUrl: (_, _) async => null,
+      );
+      registry.markActiveSessionUnseekable();
+      http.Request? decision;
+      http.Response json(Object body) =>
+          http.Response(jsonEncode({'MediaContainer': body}), 200, headers: {'content-type': 'application/json'});
+      final client = makeClient((request) async {
+        switch (request.url.path) {
+          case '/library/metadata/42':
+            return json({
+              'Metadata': [
+                {
+                  'ratingKey': '42',
+                  'type': 'movie',
+                  'title': 'Movie',
+                  'Media': [
+                    {
+                      'id': 7,
+                      'container': 'mkv',
+                      'Part': [
+                        {
+                          'id': 99,
+                          'key': '/library/parts/99/file.mkv',
+                          'Stream': [
+                            {'streamType': 1, 'id': 300, 'codec': 'hevc'},
+                            {'streamType': 2, 'id': 301, 'index': 1, 'codec': 'aac', 'selected': true},
+                            {'streamType': 3, 'id': 401, 'index': 2, 'codec': codec, 'selected': true},
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            });
+          case '/video/:/transcode/universal/decision':
+            decision = request;
+            return json({
+              'generalDecisionCode': 1001,
+              'transcodeDecisionCode': 1001,
+              'Metadata': [
+                {
+                  'Media': [
+                    {'container': 'mp4', 'protocol': 'hls', 'selected': true},
+                  ],
+                },
+              ],
+            });
+        }
+        return http.Response('', 200);
+      });
+      addTearDown(client.close);
+      final result = await client.getPlaybackInitialization(
+        PlaybackInitializationOptions(
+          metadata: testMediaItem(id: '42', backend: MediaBackend.plex, kind: MediaKind.movie, serverId: 'server-id'),
+          selectedMediaIndex: 0,
+          sessionIdentifier: 'session-id',
+          transcodeSessionId: 'transcode-id',
+        ),
+      );
+      return (result, decision?.url.queryParameters['subtitles']);
+    }
+
+    test('leaves a subtitle the player draws out of the picture', () async {
+      final (result, subtitles) = await openWithSubtitle('ass');
+      expect(result.isTranscoding, isTrue);
+      expect(subtitles, 'none');
+      expect(result.primarySubtitleBurnedByServer, isFalse);
+      expect(registry.burnSubtitleStreamId, isNull);
+    });
+
+    test('burns a subtitle the player cannot draw', () async {
+      final (result, subtitles) = await openWithSubtitle('dvd_subtitle');
+      expect(subtitles, 'burn');
+      expect(result.primarySubtitleBurnedByServer, isTrue);
+      expect(registry.burnSubtitleStreamId, 401);
+    });
   });
 
   test('transcode burns the selected embedded stream whatever its format', () {

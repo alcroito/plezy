@@ -72,6 +72,7 @@ Each launch starts with `Startup phase: phase=dart_main`. Lines tagged `[WebOS-B
 | `[WebOS-Feed] Opening ... (Dolby Vision profile N)` | The native player (section 12) |
 | `[WebOS-NDL\|Feed] Video placement fit=.. zoom=.. video=.. view=.. src=.. dst=..` | Where the picture is placed (section 15) |
 | `[WebOS-DirectStream] ...` | Unseekable detection and the switch to the server's stream (section 16) |
+| `[WebOS-Sub] ...` | Subtitles the file reader cannot deliver, and the switch to burned ones (section 16) |
 | `[WebOS-Audio] ...` | DTS/TrueHD sent to the server's stream, and audio track switches that reopen it (section 16) |
 | `[WebOS-NDL] Playback error ... 100 Playing error` | LG's player gave up; the reason is in `/var/log/messages` (`starfish-media-pipeline`) |
 
@@ -824,8 +825,9 @@ Not yet tested on a TV.
 
 **Why the server's stream failed for that title** (ether 0.3.30, 2026-12-05):
 
-1. Plezy's fallback request passes the selected subtitle, so for an embedded ASS track the server
-   burns it in and re-encodes the video, although Plezy also draws the same subtitles itself.
+1. Plezy's fallback request passed the selected subtitle, so for an embedded ASS track the server
+   burned it in and re-encoded the video, although Plezy also draws the same subtitles itself
+   (changed on 2026-12-25, see below).
 2. ether's HLS master playlist offered four quality levels: HEVC at the top and H.264 below
    (it encodes lower levels as H.264 for SDR sources).
 3. LG's player starts on the lowest level and steps up; when it reaches the HEVC level, GStreamer's
@@ -833,9 +835,23 @@ Not yet tested on a TV.
    mid-stream), which LG reports as `100 Playing error`. All five attempts failed 10-45 s in.
 
 ether already serves one level to `Plex for LG` and to platform `webOS`, but Plezy reports
-`Linux`. Reported as braedonsaunders/ether#1179. Plezy-side options (not done): ask for
-`subtitles=none` when Plezy renders the subtitle (upstream does this, see `WEBOS_UPSTREAM_TODO.md`
-item 3), open only the top level's playlist, or report platform `webOS` (item 4).
+`Linux`. Reported as braedonsaunders/ether#1179. Plezy-side options (not done): open only the top
+level's playlist, or report platform `webOS` (`WEBOS_UPSTREAM_TODO.md` item 4).
+
+**Who draws the subtitles on the server's stream** (2026-12-25, idea from `c62603e4b`):
+
+- Plezy draws embedded ASS, SSA, SRT and PGS from the original MKV, and asks for `subtitles=none`, so
+  a server can copy the video.
+- The server burns them in for other formats, files that are not MKV, reduced quality or a forced
+  transcode (reading the original costs its full bitrate), and MKVs without a Cues index (the reader
+  would have to read from the start to reach a resume position).
+- If the reader fails while the stream plays, Plezy reopens the stream once with the subtitle burned
+  in and draws nothing over it: header unreadable twice, three failed reads before the first good one
+  (503, other errors, a 200 without range support), no index, or a compressed text track (not
+  supported by the reader; PGS is). Later subtitle changes reopen the stream again; Off removes it.
+- `PlaybackInitializationResult.primarySubtitleBurnedByServer` tells the app which case applies.
+
+Unit tests only, not yet tested on a TV.
 
 **Audio tracks on the server's stream** (2026-12-25, from `d188716e6`): the stream carries one audio
 track, so picking another reopens it at the current position with that track

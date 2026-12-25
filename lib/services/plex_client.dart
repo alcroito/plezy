@@ -1,6 +1,7 @@
 import '../mpv/player/platform/player_webos.dart';
 import '../mpv/player/platform/webos_subtitle_engine.dart';
 import 'dart:async';
+import 'dart:io' show Platform;
 import '../utils/isolate_helper.dart';
 import '../utils/json_utils.dart';
 import 'package:flutter/foundation.dart';
@@ -3768,11 +3769,8 @@ class PlexClient
           rawMkvUrl: rawMkvUrl,
           headers: config.token != null ? {'X-Plex-Token': config.token!} : null,
           initialAudioStreamId: defaultAudioId,
-          buildDirectStreamUrl: (audioStreamId) async {
-            final requestedSubtitleTrack = _resolveTranscodeSubtitleTrack(
-              data.mediaInfo,
-              options.preferredSubtitleTrack,
-            );
+          buildDirectStreamUrl: (audioStreamId, burnSubtitleStreamId) async {
+            final burnedTrack = data.mediaInfo?.subtitleTracks.where((s) => s.id == burnSubtitleStreamId).firstOrNull;
             // A new id per request, so a changed audio stream is not served from the running transcode.
             final suffix = '${DateTime.now().millisecondsSinceEpoch}-${++directStreamRequests}';
             final res = await buildTranscodeStartPath(
@@ -3785,7 +3783,7 @@ class PlexClient
                   ? options.transcodeSessionId!
                   : 'webos-ds-trans-$suffix',
               audioStreamId: audioStreamId ?? defaultAudioId,
-              selectedSubtitleTrack: requestedSubtitleTrack,
+              selectedSubtitleTrack: burnedTrack,
               partId: data.mediaInfo?.partId,
               withholdDirectPlay: true,
             );
@@ -3797,6 +3795,10 @@ class PlexClient
         );
       }
       final sourceCodecRefused = !isTrack && await _sourceCodecRefused(data, options);
+      final requestedSubtitle = _resolveTranscodeSubtitleTrack(data.mediaInfo, options.preferredSubtitleTrack);
+      final drawnByPlayer = !isTrack && _playerDrawsSubtitle(requestedSubtitle, data, options);
+      final burnedSubtitle = drawnByPlayer ? null : _selectedInternalSubtitleForHls(requestedSubtitle);
+      if (!isTrack) WebosDirectStreamFallbackRegistry.instance.burnSubtitleStreamId = burnedSubtitle?.id;
       final wantTranscode = isTrack
           ? !audioPreset.isOriginal
           : sourceCodecRefused || options.forceTranscode || _presetNeedsTranscode(options.qualityPreset, data);
@@ -3831,7 +3833,6 @@ class PlexClient
         final resolvedAudioId = carriedAudioTrack == null
             ? _resolveAudioStreamId(options.selectedAudioStreamId, data.mediaInfo)
             : carriedAudioStreamId;
-        final requestedSubtitleTrack = _resolveTranscodeSubtitleTrack(data.mediaInfo, options.preferredSubtitleTrack);
         final result = await buildTranscodeStartPath(
           ratingKey: options.metadata.id,
           mediaIndex: data.selectedMediaIndex,
@@ -3840,7 +3841,7 @@ class PlexClient
           sessionIdentifier: options.sessionIdentifier!,
           transcodeSessionId: options.transcodeSessionId!,
           audioStreamId: resolvedAudioId,
-          selectedSubtitleTrack: requestedSubtitleTrack,
+          selectedSubtitleTrack: burnedSubtitle,
           partId: data.mediaInfo?.partId,
           withholdDirectPlay: sourceCodecRefused || options.forceTranscode,
         );
@@ -3851,8 +3852,7 @@ class PlexClient
         // it and no sidecar to fall back on. Falling through reports the refusal and direct play
         // delivers it, which is what the burn-refusal fallback below already does.
         final burnUndeliverable =
-            _requestsSubtitleBurn(requestedSubtitleTrack) &&
-            _selectedInternalSubtitleForHls(requestedSubtitleTrack) == null;
+            !drawnByPlayer && _requestsSubtitleBurn(requestedSubtitle) && burnedSubtitle == null;
         if (!burnUndeliverable && result.outcome == TranscodeDecisionOutcome.transcodeOk && result.startPath != null) {
           final transcodeUrl = '${config.baseUrl}${result.startPath}'.withPlexToken(config.token);
           final subtitleSidecars = _buildTranscodeSidecarSubtitles(data.mediaInfo);
@@ -3863,6 +3863,7 @@ class PlexClient
             subtitleSidecars: subtitleSidecars,
             isOffline: false,
             isTranscoding: true,
+            primarySubtitleBurnedByServer: burnedSubtitle != null,
             activeAudioStreamId: resolvedAudioId,
             playMethod: 'Transcode',
             playSessionId: options.sessionIdentifier,
@@ -3924,6 +3925,18 @@ class PlexClient
   /// option. Only an explicit refusal gates Plex direct play; a device the
   /// hardware probe reports without a decoder still direct-plays, as it
   /// always has on Plex.
+  /// Whether the webOS player draws [track] over the server's stream itself, reading it from the
+  /// original file. Not at a reduced quality: that read costs the full bitrate.
+  bool _playerDrawsSubtitle(MediaSubtitleTrack? track, PlexVideoPlaybackData data, PlaybackInitializationOptions options) {
+    if (!Platform.isLinux || track == null || (track.key?.isNotEmpty ?? false)) return false;
+    if (!options.qualityPreset.isOriginal || options.forceTranscode) return false;
+    if (WebosDirectStreamFallbackRegistry.instance.lacksIndex(options.metadata.id)) return false;
+    final path = Uri.tryParse(_trackStreamUrl(data.videoUrl, options) ?? '')?.path.toLowerCase() ?? '';
+    final container = _selectedVersion(data)?.container?.toLowerCase();
+    if (container != 'mkv' && !path.endsWith('.mkv')) return false;
+    return WebosDirectStreamFallbackRegistry.canDrawMkvSubtitle(track.codec);
+  }
+
   Future<bool> _sourceCodecRefused(
     PlexVideoPlaybackData data,
     PlaybackInitializationOptions options,

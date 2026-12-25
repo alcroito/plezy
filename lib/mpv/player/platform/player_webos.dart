@@ -141,6 +141,15 @@ class PlayerWebos extends PlayerBase {
   int _targetResumeStartMs = 0;
   DateTime? _openStartedAt;
   String? _selectedSubTrackId;
+
+  /// The subtitle that is part of the server's picture; nothing is drawn over it.
+  String? _burnedSubTrackId;
+
+  /// The app chose this burned stream and reloads it when the subtitle changes.
+  bool _burnNegotiatedByApp = false;
+  String? _subtitleReaderFailure;
+
+  bool get subtitleIsBurnedIn => _burnedSubTrackId != null;
   bool _isCurrentStreamHls = false;
   bool _isHotSwapping = false;
   bool _saw702Error = false;
@@ -607,7 +616,68 @@ class PlayerWebos extends PlayerBase {
     }
 
     _selectedSubTrackId = _initialPlexSelectedSubId;
+    final burnedId = _isCurrentStreamHls ? _serverBurnedSubtitleId : null;
+    _burnedSubTrackId = burnedId == null ? null : 's_$burnedId';
     return entries;
+  }
+
+  int? get _serverBurnedSubtitleId {
+    final registry = WebosDirectStreamFallbackRegistry.instance;
+    return registry.hasSessionFor(_lastResolvedUri) ? registry.burnSubtitleStreamId : null;
+  }
+
+  /// The selected embedded subtitle when only the server can show it, null when Plezy draws it.
+  int? get _subtitleToBurn {
+    final id = _selectedSubTrackId;
+    if (id == null || _subIdToExternalUri.containsKey(id)) return null;
+    for (final track in _pendingMediaInfo?.subtitleTracks ?? const <MediaSubtitleTrack>[]) {
+      if ('s_${track.id}' != id) continue;
+      final drawable =
+          _subtitleReaderFailure == null && WebosDirectStreamFallbackRegistry.canDrawMkvSubtitle(track.codec);
+      return drawable ? null : track.id;
+    }
+    return null;
+  }
+
+  void _startSubtitleReader(String url, Map<String, String>? headers, {required int sourceId, bool paused = false}) {
+    _cachedMkvSubTrackId = null;
+    _cachedMkvTrackListLen = -1;
+    _cachedMkvTrackNum = null;
+    _mkvExtractor = WebosMkvSubtitleExtractor(
+      url: _resolveUrlWithHeaders(url, headers),
+      headers: headers,
+      getCurrentPositionMs: () => sourcePositionFor(currentPosition).inMilliseconds,
+      onCuesUpdated: _refreshActiveSubtitleCues,
+      onUnavailable: (reason) {
+        if (_isClosed || _currentSourceId != sourceId || _subtitleReaderFailure != null) return;
+        _subtitleReaderFailure = reason;
+        appLogger.w('[WebOS-Sub] Cannot read subtitles from the file: $reason');
+        unawaited(_updateServerSubtitle());
+      },
+      initialPaused: paused,
+    );
+    unawaited(_mkvExtractor!.start());
+  }
+
+  /// Reopens the server's stream when the subtitle it burns in no longer matches the selection.
+  Future<void> _updateServerSubtitle() async {
+    final sourceId = _currentSourceId;
+    final waited = Stopwatch()..start();
+    bool outdated() =>
+        _isCurrentStreamHls &&
+        !_burnNegotiatedByApp &&
+        !_subtitlesHidden &&
+        WebosDirectStreamFallbackRegistry.instance.hasSessionFor(_lastResolvedUri) &&
+        (_subtitleToBurn == null ? null : 's_$_subtitleToBurn') != _burnedSubTrackId;
+    if (!outdated()) return;
+    // A swap before the first stream has reported its tracks would leave the app waiting for them.
+    while (!_videoReadyForSubtitles || _isHotSwapping) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (_isClosed || _currentSourceId != sourceId || waited.elapsed > const Duration(seconds: 30)) return;
+    }
+    if (!outdated()) return;
+    appLogger.i('[WebOS-Sub] Reopening the Direct Stream, burned subtitle: ${_subtitleToBurn ?? 'none'}');
+    await _hotSwapToDirectStream(currentSourcePositionMs, markUnseekable: false);
   }
 
   @override
@@ -657,6 +727,7 @@ class PlayerWebos extends PlayerBase {
     _isCurrentStreamHls = isHls;
     _activeHlsAudioStreamId = isHls ? _requestedAudioStreamId : null;
     _pendingAudioHotSwapStreamId = null;
+    _burnNegotiatedByApp = isHls && _serverBurnedSubtitleId != null;
     _saw702Error = false;
     _ndlPositionKnown = false;
 
@@ -774,15 +845,12 @@ class PlayerWebos extends PlayerBase {
       final mkvUrlForSubs = !isHls
           ? resolvedUri
           : WebosDirectStreamFallbackRegistry.instance.lastRawMkvUrl;
-      if (mkvUrlForSubs != null && mkvUrlForSubs.isNotEmpty && !isLive && _subIdToEmbeddedOrderIndex.isNotEmpty) {
-        _mkvExtractor = WebosMkvSubtitleExtractor(
-          url: _resolveUrlWithHeaders(mkvUrlForSubs, media.headers),
-          headers: media.headers,
-          getCurrentPositionMs: () => sourcePositionFor(currentPosition).inMilliseconds,
-          onCuesUpdated: _refreshActiveSubtitleCues,
-          initialPaused: !play,
-        );
-        unawaited(_mkvExtractor!.start());
+      if (mkvUrlForSubs != null &&
+          mkvUrlForSubs.isNotEmpty &&
+          !isLive &&
+          _burnedSubTrackId == null &&
+          _subIdToEmbeddedOrderIndex.isNotEmpty) {
+        _startSubtitleReader(mkvUrlForSubs, media.headers, sourceId: sourceId, paused: !play);
       }
 
       // Pre-load selected subtitle if external/streamable
@@ -1326,6 +1394,10 @@ class PlayerWebos extends PlayerBase {
 
   void _refreshActiveSubtitleCues() {
     if (_isClosed) return;
+    if (_burnedSubTrackId != null) {
+      if (activeSubtitleCues.value.isNotEmpty) activeSubtitleCues.value = const [];
+      return;
+    }
     final autoSub = WebosSubtitlePreferenceStore.instance.checkAutoSelect<SubtitleTrack>(
       currentTrack: state.track.subtitle,
       availableTracks: state.tracks.subtitle,
@@ -1546,6 +1618,8 @@ class PlayerWebos extends PlayerBase {
     _loadedExternalPrefixMaxEndMs.clear();
     _activeHlsAudioStreamId = null;
     _pendingAudioHotSwapStreamId = null;
+    _burnedSubTrackId = null;
+    _subtitleReaderFailure = null;
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
     _cachedMkvTrackNum = null;
@@ -1614,7 +1688,10 @@ class PlayerWebos extends PlayerBase {
     String? failureMessage;
     try {
       final audioStreamId = audioStreamIdOverride ?? _activeHlsAudioStreamId ?? _requestedAudioStreamId;
-      final dsUrl = await WebosDirectStreamFallbackRegistry.instance.obtainDirectStreamUrl(
+      final registry = WebosDirectStreamFallbackRegistry.instance;
+      if (!_burnNegotiatedByApp) registry.burnSubtitleStreamId = _subtitleToBurn;
+      final burnedId = registry.burnSubtitleStreamId;
+      final dsUrl = await registry.obtainDirectStreamUrl(
         audioStreamId: audioStreamId,
         markUnseekable: markUnseekable,
       );
@@ -1630,8 +1707,18 @@ class PlayerWebos extends PlayerBase {
       _targetResumeStartMs = targetPosMs;
       _openStartedAt = DateTime.now();
       WebosSubtitleClock.instance.notifySeek(targetPosMs, holdBlankUntilTick: true);
-      // Preserve _mkvExtractor (fed via lastRawMkvUrl) so ASS/PGS extraction continues seamlessly.
-      _mkvExtractor?.notifySeek(targetPosMs);
+      _burnedSubTrackId = burnedId == null ? null : 's_$burnedId';
+      final rawMkvUrl = registry.lastRawMkvUrl;
+      if (burnedId != null) {
+        _mkvExtractor?.dispose();
+        _mkvExtractor = null;
+        activeSubtitleCues.value = const [];
+      } else if (_mkvExtractor != null) {
+        // Fed from the original file, so it keeps running across the swap.
+        _mkvExtractor!.notifySeek(targetPosMs);
+      } else if (_subtitleReaderFailure == null && rawMkvUrl != null && _subIdToEmbeddedOrderIndex.isNotEmpty) {
+        _startSubtitleReader(rawMkvUrl, _lastHeaders, sourceId: sourceId);
+      }
 
       _stopPositionTimer();
       final eventSub = _videoEventSub;
@@ -1928,6 +2015,7 @@ class PlayerWebos extends PlayerBase {
     if (track.id == SubtitleTrack.off.id || track.id == 'no') {
       _selectedSubTrackId = null;
       updateSelectedSubtitleTrack('no');
+      unawaited(_updateServerSubtitle());
       _refreshActiveSubtitleCues();
       return;
     }
@@ -1937,6 +2025,7 @@ class PlayerWebos extends PlayerBase {
       _subIdToExternalUri[track.id] = _resolveUrlWithHeaders(track.uri!, _lastHeaders);
     }
     unawaited(_ensureSubtitleLoaded(track.id));
+    unawaited(_updateServerSubtitle());
     _refreshActiveSubtitleCues();
   }
 
@@ -2013,6 +2102,7 @@ class PlayerWebos extends PlayerBase {
         break;
       case 'sub-visibility':
         _subtitlesHidden = (value == 'no');
+        unawaited(_updateServerSubtitle());
         _refreshActiveSubtitleCues();
         break;
       case 'sub-delay':

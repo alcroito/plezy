@@ -76,17 +76,14 @@ What it does (`lib/services/plex_client.dart`, `player_webos.dart`):
 Why not picked: tangled with libass, the persistent v2 unseekable cache (this branch keeps the
 list for the session only) and upstream's seek grace logic.
 
+Done on 2026-12-25 as this fork's own code (behaviour in `WEBOS_DEVICE_NOTES.md` section 16); no
+libass, no preflight request, session-only marks. Unit tests only.
+
 TODO:
-- [ ] Port the `suppressBurn` part first: in `plex_client.dart` `buildDirectStreamUrl`, pass
-      `selectedSubtitleTrack: null` when the subtitle is an embedded text track Plezy renders
-      (ASS/SSA/SRT) and the raw MKV URL is reachable. Check ether's log shows
-      `videoCopy=true` and no `burning in` for Apothecary Diaries S02E01.
-- [ ] Then the 503 fallback: `_maybeFallbackToServerBurnedSubtitles`,
-      `buildBurnInDirectStreamUrl`, `_burnedEmbeddedSubtitleId` (hides the local overlay).
-- [ ] Do not take `inspectMkvForPlayback`'s persistent cache or `kUnseekableCacheSchemaVersion`;
-      keep the session-only registry and "Retry Direct Play".
-- [ ] Test: a title whose raw MKV read fails (block the part URL, or a server returning 503);
-      expect one switch to burned subtitles, no retry loop, no doubled subtitles.
+- [ ] On the TV: Apothecary Diaries S02E01 through the Direct Stream; ether's log should show
+      `videoCopy=true` and no `burning in`, with the subtitles on screen once.
+- [ ] On the TV: a title whose raw MKV read fails; expect one switch to burned subtitles
+      (`[WebOS-Sub]` lines), no loop, no doubled subtitles.
 - [ ] Independent of this: ether issue braedonsaunders/ether#1179 (mixed H.264/HEVC ABR
       ladder). Until it is fixed, Direct Stream on the LG player can still fail when it steps up
       to the HEVC level; see item 4.

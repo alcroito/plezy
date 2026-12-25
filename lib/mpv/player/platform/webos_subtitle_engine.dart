@@ -51,7 +51,25 @@ class WebosDirectStreamFallbackRegistry {
   String? lastRawMkvUrl;
   Map<String, String>? lastHeaders;
   int? activeAudioStreamId;
-  Future<String?> Function(int? audioStreamId)? _buildDirectStreamUrlCallback;
+
+  /// The embedded subtitle the server has to draw into the picture, null while Plezy draws it.
+  int? burnSubtitleStreamId;
+  Future<String?> Function(int? audioStreamId, int? burnSubtitleStreamId)? _buildDirectStreamUrlCallback;
+
+  /// Items without a Cues index: the subtitle reader would have to read the file from the start.
+  final Set<String> _unindexedKeys = {};
+
+  /// Embedded subtitle codecs Plezy draws from the MKV itself.
+  static bool canDrawMkvSubtitle(String? codec) => const {
+    'ass',
+    'ssa',
+    'srt',
+    'subrip',
+    'pgs',
+    'hdmv_pgs_subtitle',
+  }.contains(codec?.trim().toLowerCase());
+
+  bool lacksIndex(String ratingKey) => _unindexedKeys.contains(ratingKey);
 
   /// Earlier builds stored the list here permanently.
   static final File _legacyCacheFile = File(
@@ -70,6 +88,7 @@ class WebosDirectStreamFallbackRegistry {
   int clearUnseekable() {
     final count = _unseekableKeys.length;
     _unseekableKeys.clear();
+    _unindexedKeys.clear();
     appLogger.i('[WebOS-DirectStream] Cleared $count unseekable MKV mark(s)');
     return count;
   }
@@ -77,6 +96,7 @@ class WebosDirectStreamFallbackRegistry {
   /// Forgets one item, so its next play tries direct play. False when it was not marked.
   bool clearUnseekableItem(String ratingKey) {
     final removed = _unseekableKeys.remove(ratingKey);
+    _unindexedKeys.remove(ratingKey);
     if (removed) appLogger.i('[WebOS-DirectStream] Cleared the unseekable MKV mark for ratingKey=$ratingKey');
     return removed;
   }
@@ -84,6 +104,8 @@ class WebosDirectStreamFallbackRegistry {
   @visibleForTesting
   void debugReset() {
     _unseekableKeys.clear();
+    _unindexedKeys.clear();
+    burnSubtitleStreamId = null;
     activeRatingKey = null;
     lastRawMkvUrl = null;
     lastHeaders = null;
@@ -95,13 +117,14 @@ class WebosDirectStreamFallbackRegistry {
     required String ratingKey,
     required String? rawMkvUrl,
     required Map<String, String>? headers,
-    required Future<String?> Function(int? audioStreamId) buildDirectStreamUrl,
+    required Future<String?> Function(int? audioStreamId, int? burnSubtitleStreamId) buildDirectStreamUrl,
     int? initialAudioStreamId,
   }) {
     activeRatingKey = ratingKey;
     lastRawMkvUrl = rawMkvUrl;
     lastHeaders = headers;
     activeAudioStreamId = initialAudioStreamId;
+    burnSubtitleStreamId = null;
     _buildDirectStreamUrlCallback = buildDirectStreamUrl;
   }
 
@@ -134,7 +157,7 @@ class WebosDirectStreamFallbackRegistry {
     final cb = _buildDirectStreamUrlCallback;
     if (cb == null) return null;
     try {
-      return await cb(activeAudioStreamId);
+      return await cb(activeAudioStreamId, burnSubtitleStreamId);
     } catch (e, st) {
       appLogger.e('[WebOS-DirectStream] Failed to build fallback Direct Stream URL: $e', error: e, stackTrace: st);
       return null;
@@ -284,6 +307,7 @@ class WebosDirectStreamFallbackRegistry {
 
       if (!foundCuesInHeader && cuesOffset == null) {
         appLogger.w('[WebOS-DirectStream] MKV lacks Cues index in SeekHead; forcing Direct Stream for ratingKey=$ratingKey');
+        _unindexedKeys.add(ratingKey);
         markActiveSessionUnseekable();
         return true;
       }
@@ -303,6 +327,7 @@ class WebosDirectStreamFallbackRegistry {
         if (respCues.statusCode != 206 && respCues.statusCode != 200) {
           await respCues.drain<void>();
           appLogger.w('[WebOS-DirectStream] MKV Cues at $cuesOffset unreachable; forcing Direct Stream');
+          _unindexedKeys.add(ratingKey);
           markActiveSessionUnseekable();
           return true;
         }
@@ -318,6 +343,7 @@ class WebosDirectStreamFallbackRegistry {
             cBytes[2] != 0xBB ||
             cBytes[3] != 0x6B) {
           appLogger.w('[WebOS-DirectStream] MKV Cues signature invalid at $cuesOffset; forcing Direct Stream');
+          _unindexedKeys.add(ratingKey);
           markActiveSessionUnseekable();
           return true;
         }
@@ -2689,6 +2715,7 @@ class _MkvTrackInfo {
   final String? name;
   final WebosAssDocument? assHeader;
   final int defaultDurationMs;
+  final bool hasContentEncoding;
 
   _MkvTrackInfo({
     required this.trackNumber,
@@ -2698,6 +2725,7 @@ class _MkvTrackInfo {
     this.name,
     this.assHeader,
     this.defaultDurationMs = 0,
+    this.hasContentEncoding = false,
   });
 }
 
@@ -3094,6 +3122,12 @@ class WebosMkvSubtitleExtractor {
   final Map<String, String>? headers;
   final int Function() getCurrentPositionMs;
   final VoidCallback onCuesUpdated;
+
+  /// Called when this reader cannot deliver the active track's subtitles, with the reason for the log.
+  final void Function(String reason)? onUnavailable;
+  int? _lastFailedStatus;
+  int _failedStreams = 0;
+  bool _streamedOnce = false;
   final WebosPgsPixelDecoder? _pgsPixelDecoder;
 
   final HttpClient _httpClient = HttpClient()..connectionTimeout = const Duration(seconds: 10);
@@ -3165,6 +3199,7 @@ class WebosMkvSubtitleExtractor {
     required this.headers,
     required this.getCurrentPositionMs,
     required this.onCuesUpdated,
+    this.onUnavailable,
     bool initialPaused = false,
     @visibleForTesting WebosPgsPixelDecoder? pgsPixelDecoder,
   }) : _pgsPixelDecoder = pgsPixelDecoder,
@@ -3383,6 +3418,7 @@ class WebosMkvSubtitleExtractor {
       final nowPosMs = _effectivePositionMs();
       notifySeek(nowPosMs, forceRewind: true);
     }
+    _reportUnreadableActiveTrack();
   }
 
   bool _positionNeedsRewind(int nowPosMs, {bool inActiveStream = false}) {
@@ -3614,13 +3650,43 @@ class WebosMkvSubtitleExtractor {
   Future<void> start() async {
     try {
       await _initializeMkvHeaders();
-      if (_disposed || subtitleTracksInOrder.isEmpty) return;
+      if (!_disposed && _segmentDataOffset == 0) {
+        await _sleepInterruptible(const Duration(seconds: 1));
+        if (!_disposed) await _initializeMkvHeaders();
+      }
+      if (_disposed) return;
+      if (subtitleTracksInOrder.isEmpty) {
+        _reportUnavailable('no subtitle tracks readable (HTTP $_lastFailedStatus)');
+        return;
+      }
+      if (_cuePoints.isEmpty) _reportUnavailable('no index');
+      _reportUnreadableActiveTrack();
       onCuesUpdated();
       unawaited(_runExtractionLoop());
     } catch (e, st) {
       appLogger.w('[WebOS-MKV-Sub] Header init error: $e', error: e, stackTrace: st);
     }
   }
+
+  void _reportUnavailable(String reason) {
+    if (!_disposed) onUnavailable?.call(reason);
+  }
+
+  void _reportUnreadableActiveTrack() {
+    final track = _subTrackByNumber[_activeTrackNumber];
+    // PGS frames are inflated by their decoder.
+    if (track != null && track.hasContentEncoding && !track.codecId.toUpperCase().contains('PGS')) {
+      _reportUnavailable('compressed text track');
+    }
+  }
+
+  void _noteFailedStream(String reason) {
+    if (_disposed || _streamedOnce || ++_failedStreams != 3) return;
+    _reportUnavailable(reason);
+  }
+
+  /// A 200 answer to a request past the start is the whole file, not the requested part.
+  static bool _isUsableRange(int status, int start) => status == 206 || (status == 200 && start == 0);
 
   Future<Uint8List?> _fetchRange(int start, int length) async {
     if (_disposed || start < 0 || length <= 0) return null;
@@ -3629,8 +3695,9 @@ class WebosMkvSubtitleExtractor {
       headers?.forEach((k, v) => req.headers.set(k, v));
       req.headers.set('Range', 'bytes=$start-${start + length - 1}');
       final resp = await req.close().timeout(const Duration(seconds: 12));
-      if (resp.statusCode != 200 && resp.statusCode != 206) {
-        await resp.drain<void>();
+      if (!_isUsableRange(resp.statusCode, start)) {
+        _lastFailedStatus = resp.statusCode;
+        _abortHttpResponse(resp);
         return null;
       }
       final builder = BytesBuilder(copy: false);
@@ -4034,6 +4101,7 @@ class WebosMkvSubtitleExtractor {
         String? name;
         String? codecPrivStr;
         int defaultDurationMs = 0;
+        bool hasContentEncoding = false;
 
         int tp = bStart;
         while (tp < bEnd) {
@@ -4055,6 +4123,8 @@ class WebosMkvSubtitleExtractor {
             lang = utf8.decode(data.sublist(tbStart, tbEnd), allowMalformed: true).trim();
           } else if (tid.value == 0x536E) {
             name = utf8.decode(data.sublist(tbStart, tbEnd), allowMalformed: true).trim();
+          } else if (tid.value == 0x6D80) {
+            hasContentEncoding = true;
           } else if (tid.value == 0x23E383) {
             defaultDurationMs = _readUint(data, tbStart, tsz.value) ~/ 1000000;
           } else if (tid.value == 0x63A2 && tsz.value < 512 * 1024) {
@@ -4076,6 +4146,7 @@ class WebosMkvSubtitleExtractor {
             name: name,
             assHeader: assDoc,
             defaultDurationMs: defaultDurationMs,
+            hasContentEncoding: hasContentEncoding,
           );
           subtitleTracksInOrder.add(info);
           _subTrackByNumber[trackNum] = info;
@@ -4232,10 +4303,13 @@ class WebosMkvSubtitleExtractor {
         _abortHttpResponse(resp);
         return;
       }
-      if (resp.statusCode != 200 && resp.statusCode != 206) {
+      if (!_isUsableRange(resp.statusCode, startOffset)) {
         _abortHttpResponse(resp);
+        _noteFailedStream('HTTP ${resp.statusCode}');
+        if (!_streamedOnce) await _sleepInterruptible(const Duration(seconds: 1));
         return;
       }
+      _streamedOnce = true;
 
       Uint8List carry = Uint8List(0);
       int skipBytesRemaining = 0;
@@ -4362,6 +4436,7 @@ class WebosMkvSubtitleExtractor {
           req.abort();
         } catch (_) {}
       }
+      if (gen == _streamGeneration) _noteFailedStream('read error');
     } finally {
       if (identical(_activeRequest, req)) {
         _activeRequest = null;

@@ -1169,7 +1169,7 @@ extension _VideoPlayerOpenMethods on VideoPlayerScreenState {
       // server burned into the picture: it is already visible, and no native
       // track will ever arrive to match it.
       primarySubtitleIsServerRendered:
-          primarySubtitleTranscoding() &&
+          (result.primarySubtitleBurnedByServer ?? primarySubtitleTranscoding()) &&
           openSubtitleSelection.primarySourceStreamId != null &&
           openSubtitleSelection.primarySidecar == null,
       // A declined carry is still the viewer's choice: a late native pass may

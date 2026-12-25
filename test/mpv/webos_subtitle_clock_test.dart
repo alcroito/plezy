@@ -41,6 +41,30 @@ void main() {
     expect(clock.currentPositionMs, 0);
   });
 
+  test('a compressed text track is reported as unreadable, a compressed PGS track is not', () {
+    Uint8List el(List<int> id, List<int> body) => Uint8List.fromList([...id, 0x80 | body.length, ...body]);
+    List<int> track(int number, String codec) => el([0xAE], [
+      ...el([0xD7], [number]),
+      ...el([0x83], [0x11]),
+      ...el([0x86], utf8.encode(codec)),
+      ...el([0x6D, 0x80], [0x62, 0x40, 0x80]),
+    ]);
+    final reasons = <String>[];
+    final extractor = WebosMkvSubtitleExtractor(
+      url: 'http://127.0.0.1:1/compressed.mkv',
+      headers: null,
+      getCurrentPositionMs: () => 0,
+      onCuesUpdated: () {},
+      onUnavailable: reasons.add,
+    );
+    addTearDown(() => extractor.dispose(deferPgsDispose: false));
+    extractor.debugParseTracksElement(Uint8List.fromList([...track(3, 'S_HDMV/PGS'), ...track(4, 'S_TEXT/ASS')]));
+    extractor.setActiveTrackNumber(3);
+    expect(reasons, isEmpty);
+    extractor.setActiveTrackNumber(4);
+    expect(reasons, ['compressed text track']);
+  });
+
   test('a text block without a duration uses the track DefaultDuration', () {
     Uint8List el(List<int> id, List<int> body) => Uint8List.fromList([...id, 0x80 | body.length, ...body]);
 

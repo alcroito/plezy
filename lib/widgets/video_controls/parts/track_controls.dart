@@ -32,12 +32,18 @@ extension _PlexVideoControlsTrackMethods on _PlexVideoControlsState {
   /// The same question [TrackControlsState.burnsSelectedSubtitle] answers, but
   /// asked of the raw inputs: the state object drops the selection when source
   /// switching is unavailable, while this hint is about what is on screen.
-  bool _hasBurnedSourceSubtitle() => PlaybackSubtitleResolver.burnsCurrentSelection(
-    isTranscoding: widget.isTranscoding,
-    isLive: widget.isLive,
-    choice: widget.selectedSubtitleChoice,
-    sidecars: widget.sourceSubtitleSidecars,
-  );
+  bool _hasBurnedSourceSubtitle() {
+    final player = widget.player;
+    if (player is PlayerWebos && !widget.isLive && widget.metadata.backend == MediaBackend.plex) {
+      return player.subtitleIsBurnedIn;
+    }
+    return PlaybackSubtitleResolver.burnsCurrentSelection(
+      isTranscoding: widget.isTranscoding,
+      isLive: widget.isLive,
+      choice: widget.selectedSubtitleChoice,
+      sidecars: widget.sourceSubtitleSidecars,
+    );
+  }
 
   void _onSubtitleTrackChanged(SubtitleTrack track) {
     if (track.id != 'no' && !_subtitlesVisible) {

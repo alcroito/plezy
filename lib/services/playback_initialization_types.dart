@@ -150,6 +150,10 @@ class PlaybackInitializationResult {
   /// `true` when [videoUrl] points at a backend transcoding stream.
   final bool isTranscoding;
 
+  /// Whether the stream has the embedded primary subtitle in its picture. Null when the backend does
+  /// not say; a transcode is then assumed to burn it in.
+  final bool? primarySubtitleBurnedByServer;
+
   /// Non-null when a non-original preset was requested but fallback kicked in.
   final TranscodeFallbackReason? fallbackReason;
 
@@ -194,6 +198,7 @@ class PlaybackInitializationResult {
     this.subtitleSidecars = const [],
     this.isOffline = false,
     this.isTranscoding = false,
+    this.primarySubtitleBurnedByServer,
     this.fallbackReason,
     this.activeAudioStreamId,
     this.playSessionId,
