@@ -361,7 +361,10 @@ void main() {
 
       final fakePlatform = _FakeVideoPlayerPlatform();
       final webosPlayer = PlayerWebos(platformOverride: fakePlatform);
+      final stuckSeekLimit = PlayerWebos.stuckSeekLimit;
+      PlayerWebos.stuckSeekLimit = const Duration(seconds: 2);
       addTearDown(() async {
+        PlayerWebos.stuckSeekLimit = stuckSeekLimit;
         await webosPlayer.dispose();
         await fakePlatform.disposeAll();
         WebosDirectStreamFallbackRegistry.instance.debugReset();

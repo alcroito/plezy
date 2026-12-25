@@ -150,8 +150,10 @@ class PlayerWebos extends PlayerBase {
   bool _burnNegotiatedByApp = false;
   String? _subtitleReaderFailure;
 
-  /// The `start.m3u8` request of the server's stream that is playing.
+  /// The `start.m3u8` request of the server session the subtitles belong to. In Direct Play it is
+  /// only registered for the subtitles and never opened, so the server does not convert the video.
   String? _serverStreamUrl;
+  bool _serverSessionRequested = false;
   WebosServerSubtitleStream? _serverSubtitles;
   String? _serverSubtitleFailure;
   DateTime? _readerBehindSince;
@@ -647,17 +649,39 @@ class PlayerWebos extends PlayerBase {
     return null;
   }
 
-  bool _serverCanSend(MediaSubtitleTrack track) =>
-      _serverSubtitleFailure == null &&
-      WebosServerSubtitleStream.servesUrl(_serverStreamUrl) &&
-      WebosServerSubtitleStream.supports(track.codec);
+  bool _serverCanSend(MediaSubtitleTrack track) {
+    if (_serverSubtitleFailure != null || !WebosServerSubtitleStream.supports(track.codec)) return false;
+    final url = _serverStreamUrl;
+    if (url != null || _isCurrentStreamHls) return WebosServerSubtitleStream.servesUrl(url);
+    return _textureId != null &&
+        _native == null &&
+        WebosDirectStreamFallbackRegistry.instance.hasSessionFor(_lastResolvedUri);
+  }
 
-  /// Takes the selected subtitle from the server while its stream plays, so the TV does not have to
-  /// download the original file next to the video. The file reader stays idle meanwhile.
+  /// Registers a session for the subtitles of a Direct Play. Only once the picture runs: ether takes
+  /// a session that ends before that for a failed start and forces a transcode on the next play.
+  Future<void> _requestServerSession() async {
+    if (_serverSessionRequested || !_ndlPositionKnown) return;
+    _serverSessionRequested = true;
+    final sourceId = _currentSourceId;
+    final registry = WebosDirectStreamFallbackRegistry.instance..burnSubtitleStreamId = null;
+    final url = await registry.obtainDirectStreamUrl(markUnseekable: false);
+    if (_isClosed || _currentSourceId != sourceId || _isCurrentStreamHls) return;
+    if (WebosServerSubtitleStream.servesUrl(url)) {
+      _serverStreamUrl = _resolveUrlWithHeaders(url!, _lastHeaders);
+    } else {
+      appLogger.w('[WebOS-Sub] No server session for subtitles; reading them from the file');
+      _serverSubtitleFailure = 'no session';
+    }
+    _syncServerSubtitles();
+  }
+
+  /// Takes the selected subtitle from the server, so the TV does not have to download the original
+  /// file a second time next to the video. The file reader stays idle meanwhile.
   void _syncServerSubtitles() {
     MediaSubtitleTrack? wanted;
     final id = _selectedSubTrackId;
-    if (_isCurrentStreamHls && _burnedSubTrackId == null && id != null && !_subIdToExternalUri.containsKey(id)) {
+    if (_burnedSubTrackId == null && id != null && !_subIdToExternalUri.containsKey(id)) {
       wanted = _pendingMediaInfo?.subtitleTracks.where((t) => 's_${t.id}' == id && _serverCanSend(t)).firstOrNull;
     }
     _mkvExtractor?.setSuspended(wanted != null);
@@ -665,6 +689,10 @@ class PlayerWebos extends PlayerBase {
     _serverSubtitles?.dispose();
     _serverSubtitles = null;
     if (wanted == null) return;
+    if (_serverStreamUrl == null) {
+      unawaited(_requestServerSession());
+      return;
+    }
     final sourceId = _currentSourceId;
     _serverSubtitles = WebosServerSubtitleStream.open(
       startUrl: _serverStreamUrl!,
@@ -703,6 +731,9 @@ class PlayerWebos extends PlayerBase {
     appLogger.w('[WebOS-Sub] The file reader is at ${reader.readPositionMs}ms, playback at ${nowMs}ms; giving up');
     unawaited(_updateServerSubtitle());
   }
+
+  @visibleForTesting
+  static Duration stuckSeekLimit = const Duration(seconds: 12);
 
   @visibleForTesting
   static Duration readerBehindLimit = const Duration(seconds: 20);
@@ -1373,13 +1404,18 @@ class PlayerWebos extends PlayerBase {
     _posQueryInFlight = false;
     _positionTimer = Timer.periodic(const Duration(milliseconds: 90), (_) async {
       final activeTex = _textureId;
-      if (_isClosed || activeTex == null || _currentSourceId != sourceId || !state.playing || _posQueryInFlight) {
+      if (_isClosed ||
+          activeTex == null ||
+          _currentSourceId != sourceId ||
+          !state.playing ||
+          _posQueryInFlight ||
+          _isHotSwapping) {
         return;
       }
       _posQueryInFlight = true;
       try {
         final pos = await _webosPlatform.getPosition(activeTex);
-        if (!_isClosed && _currentSourceId == sourceId && _textureId == activeTex) {
+        if (!_isClosed && _currentSourceId == sourceId && _textureId == activeTex && !_isHotSwapping) {
           final posMs = pos.inMilliseconds;
           if (_targetResumeStartMs > 2000 && posMs < _targetResumeStartMs - 2000) {
             final elapsedMs = DateTime.now().difference(_openStartedAt ?? DateTime.now()).inMilliseconds;
@@ -1389,8 +1425,10 @@ class PlayerWebos extends PlayerBase {
             }
           }
           _targetResumeStartMs = 0;
-          if (posMs > 0) _ndlPositionKnown = true;
+          final firstPosition = posMs > 0 && !_ndlPositionKnown;
+          if (firstPosition) _ndlPositionKnown = true;
           handlePropertyChange('time-pos', posMs / 1000.0, sourceId: sourceId);
+          if (firstPosition) _syncServerSubtitles();
           _refreshActiveSubtitleCues();
         }
       } catch (_) {} finally {
@@ -1707,6 +1745,7 @@ class PlayerWebos extends PlayerBase {
     _serverSubtitles = null;
     _serverSubtitleFailure = null;
     _serverStreamUrl = null;
+    _serverSessionRequested = false;
     _readerBehindSince = null;
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
@@ -2014,8 +2053,8 @@ class PlayerWebos extends PlayerBase {
             // Before the first real position (still loading or resuming) LG reports 0, which is not a stuck seek.
             appLogger.i('[WebOS-NDL] Seek to ${targetMs}ms before playback reported a position; not checking for a stuck playhead');
           } else if (!seekFailed && !_saw702Error) {
-            // A seek in a remote MKV can take LG's player a few seconds (it fetches the index and a new range).
-            const attempts = 25;
+            // LG keeps reporting the old position until it has buffered at the target, on Wi-Fi for over 3 s.
+            final attempts = stuckSeekLimit.inMilliseconds ~/ 120;
             for (int i = 0; i < attempts; i++) {
               await Future<void>.delayed(const Duration(milliseconds: 120));
               if (_isClosed ||

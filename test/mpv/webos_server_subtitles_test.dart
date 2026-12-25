@@ -260,7 +260,11 @@ void main() {
     fail('timed out waiting for $what');
   }
 
-  Future<(PlayerWebos, List<int?>)> play(_Server server, {Duration position = const Duration(seconds: 1)}) async {
+  Future<(PlayerWebos, List<int?>)> play(
+    _Server server, {
+    Duration position = const Duration(seconds: 1),
+    bool directPlay = false,
+  }) async {
     final burned = <int?>[];
     WebosDirectStreamFallbackRegistry.instance.registerActiveSession(
       ratingKey: 'rk',
@@ -282,7 +286,9 @@ void main() {
       ),
     );
     platform.currentPosition = position;
-    await player.open(Media('${server.origin}$_start?session=s1&subtitles=none'));
+    await player.open(
+      Media(directPlay ? '${server.origin}/movie.mkv' : '${server.origin}$_start?session=s1&subtitles=none'),
+    );
     platform.emitEvent(1, VideoEvent(eventType: VideoEventType.initialized, duration: const Duration(minutes: 20)));
     platform.emitEvent(1, VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: true));
     return (player, burned);
@@ -353,6 +359,51 @@ void main() {
     final (_, burned) = await play(server, position: const Duration(seconds: 30));
     await until(() => burned.isNotEmpty, 'the burned stream');
     expect(burned, [401]);
+  }));
+
+  test('Direct Play takes subtitles from the server once the picture runs, without opening its stream', () => real(() async {
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    server.subtitles = (request, _) async {
+      request.response.write('$_header${_line(1, 'From the server')}');
+      await request.response.flush();
+      await Completer<void>().future;
+    };
+    final (player, sessions) = await play(server, position: Duration.zero, directPlay: true);
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(sessions, isEmpty);
+    expect(player.debugSubtitleReader!.debugIsSuspended, isTrue);
+
+    platform.currentPosition = const Duration(seconds: 1);
+    await until(() => player.activeSubtitleCues.value.isNotEmpty, 'the server cue');
+    expect(player.activeSubtitleCues.value.single.text, contains('From the server'));
+    expect(sessions, [null]);
+    expect(server.requests.where((u) => u.path == _start), isEmpty);
+    expect(platform.createdDataSources.single.uri, contains('/movie.mkv'));
+  }));
+
+  test('Direct Play reads the file when the server has no subtitles', () => real(() async {
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    final (player, sessions) = await play(server, directPlay: true);
+    await until(() => player.activeSubtitleCues.value.isNotEmpty, 'the cue from the file');
+    expect(player.activeSubtitleCues.value.single.text, contains('From the file'));
+    expect(player.debugSubtitleReader!.debugIsSuspended, isFalse);
+    expect(sessions, [null]);
+    expect(platform.createdDataSources, hasLength(1));
+  }));
+
+  test('a slow seek in Direct Play is not taken for a stuck one', () => real(() async {
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    final (player, _) = await play(server, position: const Duration(seconds: 60), directPlay: true);
+    await until(() => player.state.position == const Duration(seconds: 60), 'the first position');
+    platform.onSeekTo = (_, target) async {
+      Timer(const Duration(seconds: 5), () => platform.currentPosition = target);
+    };
+    await player.seek(const Duration(seconds: 40));
+    expect(platform.createdDataSources, hasLength(1));
+    expect(WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable('rk'), isFalse);
   }));
 
   test('the resume position is kept while the TV player still reports 0', () => real(() async {
