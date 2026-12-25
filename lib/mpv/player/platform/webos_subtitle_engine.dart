@@ -3828,6 +3828,49 @@ class WebosMkvSubtitleExtractor {
     return names;
   }
 
+  static final Map<String, ({double em, double baseline})> _fontMetrics = {};
+
+  /// Em size and distance from line top to baseline of a font from the video, per unit of ASS font
+  /// size. Null for other fonts.
+  static ({double em, double baseline})? fontMetrics(String? family) => _fontMetrics[family];
+
+  @visibleForTesting
+  static void debugSetFontMetrics(String family, ({double em, double baseline})? metrics) =>
+      metrics == null ? _fontMetrics.remove(family) : _fontMetrics[family] = metrics;
+
+  /// ASS sizes mean the line height of the font's Windows metrics, as in libass and VSFilter.
+  @visibleForTesting
+  static ({double em, double baseline})? readFontMetrics(Uint8List font) {
+    try {
+      final data = ByteData.sublistView(font);
+      final start = data.getUint32(0) == 0x74746366 ? data.getUint32(12) : 0;
+      int? head, hhea, os2;
+      for (var i = 0; i < data.getUint16(start + 4); i++) {
+        final entry = start + 12 + i * 16;
+        final offset = data.getUint32(entry + 8);
+        switch (data.getUint32(entry)) {
+          case 0x68656164:
+            head = offset;
+          case 0x68686561:
+            hhea = offset;
+          case 0x4F532F32:
+            os2 = offset;
+        }
+      }
+      if (head == null) return null;
+      var ascent = os2 == null ? 0 : data.getUint16(os2 + 74);
+      var height = os2 == null ? 0 : ascent + data.getUint16(os2 + 76);
+      if (height == 0 && hhea != null) {
+        ascent = data.getInt16(hhea + 4);
+        height = ascent - data.getInt16(hhea + 6);
+      }
+      final em = data.getUint16(head + 18) / height;
+      return em > 0.1 && em < 3.0 ? (em: em, baseline: ascent / height) : null;
+    } on RangeError {
+      return null;
+    }
+  }
+
   Future<void> _parseAndLoadAttachments(Uint8List data, int start, int end) async {
     int p = start;
     bool loadedAnyFont = false;
@@ -3880,12 +3923,17 @@ class WebosMkvSubtitleExtractor {
             final stripped = f.replaceAll(_attachmentWeightSuffixRe, '').trim();
             if (stripped.isNotEmpty) families.add(stripped);
           }
+          final metrics = readFontMetrics(fileBytes);
           for (final fam in families) {
             if (_loadedFontFamilies.add(fam)) {
               try {
                 await ui.loadFontFromList(fileBytes, fontFamily: fam);
                 loadedAnyFont = true;
-                appLogger.i('[WebOS-MKV-Font] Loaded embedded font family: "$fam" ($fileName)');
+                if (metrics != null) _fontMetrics[fam] = metrics;
+                appLogger.i(
+                  '[WebOS-MKV-Font] Loaded embedded font family: "$fam" ($fileName, size factor '
+                  '${metrics?.em.toStringAsFixed(3)})',
+                );
               } catch (_) {}
             }
           }
@@ -5098,6 +5146,9 @@ class WebosAssTextBlock extends LeafRenderObjectWidget {
   final TextAlign textAlign;
   final TextDirection textDirection;
   final StrutStyle? strutStyle;
+
+  /// Where the first baseline belongs, from the top. Flutter takes it from other font tables than ASS.
+  final double? baseline;
   final bool hasAnyStroke;
   final double maxAnisoExtraX;
   final double maxAnisoExtraY;
@@ -5113,6 +5164,7 @@ class WebosAssTextBlock extends LeafRenderObjectWidget {
     required this.textAlign,
     this.textDirection = TextDirection.ltr,
     this.strutStyle,
+    this.baseline,
     required this.hasAnyStroke,
     required this.maxAnisoExtraX,
     required this.maxAnisoExtraY,
@@ -5132,6 +5184,7 @@ class WebosAssTextBlock extends LeafRenderObjectWidget {
       textAlign: textAlign,
       textDirection: textDirection,
       strutStyle: strutStyle,
+      baseline: baseline,
       hasAnyStroke: hasAnyStroke,
       maxAnisoExtraX: maxAnisoExtraX,
       maxAnisoExtraY: maxAnisoExtraY,
@@ -5151,6 +5204,7 @@ class WebosAssTextBlock extends LeafRenderObjectWidget {
         textAlign: textAlign,
         textDirection: textDirection,
         strutStyle: strutStyle,
+        baseline: baseline,
         hasAnyStroke: hasAnyStroke,
         maxAnisoExtraX: maxAnisoExtraX,
         maxAnisoExtraY: maxAnisoExtraY,
@@ -5169,6 +5223,7 @@ class _RenderAssTextBlock extends RenderBox {
   TextAlign _textAlign;
   TextDirection _textDirection;
   StrutStyle? _strutStyle;
+  double? _baseline;
   bool _hasAnyStroke;
   double _maxAnisoExtraX;
   double _maxAnisoExtraY;
@@ -5192,6 +5247,7 @@ class _RenderAssTextBlock extends RenderBox {
     required TextAlign textAlign,
     required TextDirection textDirection,
     required StrutStyle? strutStyle,
+    required double? baseline,
     required bool hasAnyStroke,
     required double maxAnisoExtraX,
     required double maxAnisoExtraY,
@@ -5204,6 +5260,7 @@ class _RenderAssTextBlock extends RenderBox {
         _textAlign = textAlign,
         _textDirection = textDirection,
         _strutStyle = strutStyle,
+        _baseline = baseline,
         _hasAnyStroke = hasAnyStroke,
         _maxAnisoExtraX = maxAnisoExtraX,
         _maxAnisoExtraY = maxAnisoExtraY,
@@ -5280,6 +5337,7 @@ class _RenderAssTextBlock extends RenderBox {
     required TextAlign textAlign,
     required TextDirection textDirection,
     required StrutStyle? strutStyle,
+    required double? baseline,
     required bool hasAnyStroke,
     required double maxAnisoExtraX,
     required double maxAnisoExtraY,
@@ -5296,6 +5354,7 @@ class _RenderAssTextBlock extends RenderBox {
 
     final bool configChanged = layoutChanged ||
         !listEquals(_spans, spans) ||
+        _baseline != baseline ||
         _hasAnyStroke != hasAnyStroke ||
         _maxAnisoExtraX != maxAnisoExtraX ||
         _maxAnisoExtraY != maxAnisoExtraY ||
@@ -5311,6 +5370,7 @@ class _RenderAssTextBlock extends RenderBox {
     _textAlign = textAlign;
     _textDirection = textDirection;
     _strutStyle = strutStyle;
+    _baseline = baseline;
     _hasAnyStroke = hasAnyStroke;
     _maxAnisoExtraX = maxAnisoExtraX;
     _maxAnisoExtraY = maxAnisoExtraY;
@@ -5525,6 +5585,10 @@ class _RenderAssTextBlock extends RenderBox {
 
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
+    final baseline = _baseline;
+    if (baseline != null) {
+      canvas.translate(0, baseline - _fillPainter!.computeDistanceToActualBaseline(TextBaseline.alphabetic));
+    }
 
     if (_hasAnyStroke && _strokePainter != null) {
       final offsets = computeWebosAnisoStrokeOffsets(
@@ -7405,6 +7469,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     final lineHeight = cue.isAss ? 1.02 : 1.18;
 
     final resolvedSpans = <WebosAssResolvedSpan>[];
+    ({double em, double baseline})? firstMetrics;
     bool hasAnyStroke = false;
     double maxAnisoExtraX = 0.0;
     double maxAnisoExtraY = 0.0;
@@ -7431,7 +7496,21 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       final rawFs = (cue.isAss && sp.transforms.isNotEmpty)
           ? _evalTransformedDouble(baseRawFs, sp.transforms, elapsedMs, totalDur, (t) => t.fontSize)
           : baseRawFs;
-      final fontSize = cue.isAss
+      final rawFontName = (sp.fontName ?? cue.style?.fontName ?? '').trim();
+      final rawFontLower = rawFontName.toLowerCase();
+      String? fontFamily;
+      if (rawFontLower.contains('times new roman') || rawFontLower == 'times' || rawFontLower.contains('georgia') || rawFontLower.contains('garamond') || rawFontLower.contains('serif')) {
+        fontFamily = 'Times New Roman';
+      } else if (rawFontName.isNotEmpty) {
+        fontFamily = rawFontName.replaceAll(_fontWeightSuffixRe, '').trim();
+      }
+      final embedded = cue.isAss ? WebosMkvSubtitleExtractor.fontMetrics(fontFamily) : null;
+      if (resolvedSpans.isEmpty) {
+        firstMetrics = embedded;
+      }
+      final fontSize = embedded != null
+          ? (rawFs * resScaleY * embedded.em).clamp(4.0, 400.0)
+          : cue.isAss
           ? (rawFs * resScaleY * assFontCalibration).clamp(14.0, 180.0)
           : (rawFs * (screenH / 1080.0) * 0.72).clamp(18.0, 80.0);
 
@@ -7506,8 +7585,6 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       final shadOffsetY = isOpaqueBoxStyle ? 0.0 : (rawYShad * resScaleY * 0.85).clamp(-16.0, 16.0);
       final hasShadow = (shadOffsetX != 0.0 || shadOffsetY != 0.0) && shadowAlpha > 0;
 
-      final rawFontName = (sp.fontName ?? cue.style?.fontName ?? '').trim();
-      final rawFontLower = rawFontName.toLowerCase();
       final bool fnImpliesBold = rawFontLower.contains('bold');
       final bool fnImpliesItalic = rawFontLower.contains('italic') || rawFontLower.contains('oblique');
 
@@ -7520,12 +7597,6 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
         if (isStrike) TextDecoration.lineThrough,
       ]);
 
-      String? fontFamily;
-      if (rawFontLower.contains('times new roman') || rawFontLower == 'times' || rawFontLower.contains('georgia') || rawFontLower.contains('garamond') || rawFontLower.contains('serif')) {
-        fontFamily = 'Times New Roman';
-      } else if (rawFontName.isNotEmpty) {
-        fontFamily = rawFontName.replaceAll(_fontWeightSuffixRe, '').trim();
-      }
       final baseSpacing = sp.spacing ?? cue.style?.spacing ?? 0.0;
       final rawSpacing = (cue.isAss && sp.transforms.isNotEmpty)
           ? _evalTransformedDouble(baseSpacing, sp.transforms, elapsedMs, totalDur, (t) => t.letterSpacing)
@@ -7537,7 +7608,8 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
           text: sp.text,
           fontFamily: fontFamily,
           fontSize: fontSize,
-          fontWeight: isBold ? FontWeight.bold : FontWeight.w600,
+          // w600 makes Flutter thicken an embedded regular font.
+          fontWeight: isBold ? FontWeight.bold : (embedded != null ? FontWeight.w400 : FontWeight.w600),
           fontStyle: isItalic ? FontStyle.italic : FontStyle.normal,
           letterSpacing: letterSpacing,
           decoration: decoration,
@@ -7553,9 +7625,16 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       );
     }
 
-    final StrutStyle? assStrutStyle = cue.isAss
+    final lineSize = (effectiveSpans.first.fontSize ?? cue.style?.fontSize ?? 48.0) * resScaleY;
+    final isPlaced = cue.posX != null || cue.moveX1 != null;
+    final placedMetrics = isPlaced && cue.isAss ? firstMetrics : null;
+    final StrutStyle? assStrutStyle = placedMetrics != null
+        // Placed text is anchored to a line exactly as high as its ASS size. The font's own line gap
+        // would change that height, so the strut does not name the font.
+        ? StrutStyle(fontSize: lineSize, height: 1.0, leading: 0.0, forceStrutHeight: true)
+        : cue.isAss
         ? StrutStyle(
-            fontSize: ((effectiveSpans.first.fontSize ?? cue.style?.fontSize ?? 48.0) * resScaleY * assFontCalibration).clamp(14.0, 180.0),
+            fontSize: (lineSize * assFontCalibration).clamp(14.0, 180.0),
             height: 1.02,
             leading: 0.0,
             forceStrutHeight: true,
@@ -7572,6 +7651,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       spans: resolvedSpans,
       textAlign: textAlign,
       strutStyle: assStrutStyle,
+      baseline: placedMetrics == null ? null : lineSize * placedMetrics.baseline,
       hasAnyStroke: hasAnyStroke,
       maxAnisoExtraX: maxAnisoExtraX,
       maxAnisoExtraY: maxAnisoExtraY,

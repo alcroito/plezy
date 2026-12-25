@@ -899,6 +899,12 @@ Text over 24 kB is parsed in an isolate; `Path` objects are built on first use b
 create them. ether starts 10 s before the requested time; lines that are already over are parsed last.
 The log lines `Heavy scene` and `N slow frames` show what the scene consists of and the frame times.
 
+**Font size**: an ASS font size is the line height given by the font's Windows metrics, not the em size.
+Fonts from the video use `unitsPerEm / (usWinAscent + usWinDescent)` (logged as `size factor`); other
+fonts keep the fixed 0.80. The font of that opening (FOT-TsukuCOldMin) needs 0.604. A wrong factor shows as overlapping karaoke letters, because each letter has
+its own `\pos`. Lines with `\pos` or `\move` are as high as their ASS size, with the baseline at
+`usWinAscent / (usWinAscent + usWinDescent)`. Regular fonts from the video use weight 400; with 600 Flutter thickens them.
+
 **Stream limit**: ether counts Plezy's video, its file reader and the subtitle session as separate
 streams. With the default of 2 per viewer the session is refused ("Too many streams") and Plezy reads
 the subtitles from the file.

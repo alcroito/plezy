@@ -187,6 +187,44 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  test('the size factor comes from the Windows metrics, else from hhea', () {
+    Uint8List font({required bool withOs2}) {
+      final data = ByteData(300)..setUint16(4, withOs2 ? 3 : 2);
+      void table(int i, int tag, int offset) => data
+        ..setUint32(12 + i * 16, tag)
+        ..setUint32(12 + i * 16 + 8, offset);
+      table(0, 0x68656164, 100);
+      table(1, 0x68686561, 160);
+      if (withOs2) table(2, 0x4F532F32, 200);
+      data
+        ..setUint16(118, 1000)
+        ..setInt16(164, 900)
+        ..setInt16(166, -350)
+        ..setUint16(274, 1200)
+        ..setUint16(276, 400);
+      return data.buffer.asUint8List();
+    }
+
+    expect(WebosMkvSubtitleExtractor.readFontMetrics(font(withOs2: true)), (em: 0.625, baseline: 0.75));
+    expect(WebosMkvSubtitleExtractor.readFontMetrics(font(withOs2: false)), (em: 0.8, baseline: 0.72));
+    expect(WebosMkvSubtitleExtractor.readFontMetrics(Uint8List(5)), isNull);
+  });
+
+  testWidgets('a font from the video uses its own size and a line as high as the ASS size', (tester) async {
+    WebosMkvSubtitleExtractor.debugSetFontMetrics('Embedded', (em: 0.625, baseline: 0.75));
+    addTearDown(() => WebosMkvSubtitleExtractor.debugSetFontMetrics('Embedded', null));
+    cues.value = [
+      _cue(0, span: const WebosAssSpan(text: 'a', fontSize: 100, fontName: 'Embedded')),
+      _cue(1, span: const WebosAssSpan(text: 'b', fontSize: 100, fontName: 'Other')),
+    ];
+    await pump(tester);
+    final blocks = tester.widgetList<WebosAssTextBlock>(find.byType(WebosAssTextBlock)).toList();
+    expect([for (final b in blocks) b.spans.single.fontSize], [62.5, 80.0]);
+    expect([for (final b in blocks) b.spans.single.fontWeight], [FontWeight.w400, FontWeight.w600]);
+    expect(tester.getSize(find.byType(WebosAssTextBlock).first).height, closeTo(100, 1));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   test('end times match a search through all cues', () {
     final random = math.Random(7);
     final all = [
