@@ -72,6 +72,7 @@ Each launch starts with `Startup phase: phase=dart_main`. Lines tagged `[WebOS-B
 | `[WebOS-Feed] Opening ... (Dolby Vision profile N)` | The native player (section 12) |
 | `[WebOS-NDL\|Feed] Video placement fit=.. zoom=.. video=.. view=.. src=.. dst=..` | Where the picture is placed (section 15) |
 | `[WebOS-DirectStream] ...` | Unseekable detection and the switch to the server's stream (section 16) |
+| `[WebOS-Audio] ...` | DTS/TrueHD sent to the server's stream, and audio track switches that reopen it (section 16) |
 | `[WebOS-NDL] Playback error ... 100 Playing error` | LG's player gave up; the reason is in `/var/log/messages` (`starfish-media-pipeline`) |
 
 ### Native log (`plezy_native.log`)
@@ -735,6 +736,15 @@ active work moved there from `webos-2.26.0`.
   about 60,000 changed lines) and the CI commits, for the reasons above.
 - A full merge of `origin/webos` conflicts in 13 files (about 71 conflict blocks).
 
+On 2026-12-25 the commits after that (`09f03068e..92fe04de3`, seven, v2.26.0-webos.11) were
+reviewed, plus the audio part of the older `d188716e6`. GLNick's branch still sends DTS and TrueHD
+to the server's stream; the native player route here (section 12) is this fork's own.
+
+- **Picked in part:** `46bff57ee` without libass and the Plex audio track selection of `d188716e6`;
+  see the 2026-12-25 table in `WEBOS_UPSTREAM_TODO.md`.
+- **Not picked:** `82e693d5a` (rating sheet after a completed anime; applies cleanly in a dry run),
+  `aa7f6555a`, `eb5fc5416`, `b3a7d2ab2` and the merges (webOS 6 target, libass, feed layout).
+
 ## 14. Release titles in Play Version
 
 Plex servers can put a title on each `Media` (version) entry. Plex Media Server leaves it empty for
@@ -826,3 +836,25 @@ ether already serves one level to `Plex for LG` and to platform `webOS`, but Ple
 `Linux`. Reported as braedonsaunders/ether#1179. Plezy-side options (not done): ask for
 `subtitles=none` when Plezy renders the subtitle (upstream does this, see `WEBOS_UPSTREAM_TODO.md`
 item 3), open only the top level's playlist, or report platform `webOS` (item 4).
+
+**Audio tracks on the server's stream** (2026-12-25, from `d188716e6`): the stream carries one audio
+track, so picking another reopens it at the current position with that track
+(`_hotSwapToDirectStream` with `audioStreamIdOverride`). The same happens when a DTS or TrueHD track
+is picked while LG's player plays the file directly. Neither marks the item unseekable. When the
+native player runs, it switches tracks itself. Playback resumes after such a switch even if it was
+paused. Unit tests only, not yet tested on a TV.
+
+## 17. Subtitle clock after seeks
+
+`WebosSubtitleClock` (`webos_subtitle_engine.dart`) estimates the position between LG's reports.
+Since 2026-12-25 (from `46bff57ee`):
+
+- A seek during playback hides subtitles until the first position near the target arrives (10 s
+  before it to 4.5 s after it, since LG lands on the preceding keyframe), or for at most 1.2 s.
+  Reports from before the seek are ignored in that time.
+- Drift over 25 ms is corrected by 55 % per report (before: over 80 ms by 35 %).
+- `sub-delay` works on webOS (positive shows subtitles later); it was ignored before.
+- Text blocks without a duration use the track's DefaultDuration, else 3.5 s.
+- `webos_player.cc` no longer reports the seek target as the position when a seek completes.
+
+Unit tests cover the Dart parts; nothing here has been tested on a TV.

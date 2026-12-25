@@ -38,7 +38,7 @@ fixes; section B still needs a TV.
 | B4 | Extension block order after conversion differs from dovi_tool (Level 6 first); no source says LG cares | Compare on screen with a dovi_tool-converted file | |
 | B5 | plx-native clears Level 5 active-area offsets that do not fit the picture (`docs/dolby-vision.md` 1a; `ff.rs:2361-2380`) | Cropped encode with master offsets | Port the check |
 | B6 | Aspect ratio: src = video size, dst = 1920x1080 in both | 2.39:1 file (3840x1600) | Fit the dst rect (done: fitted into the view's physical size; on the G4 the space is 2880x1620, see `WEBOS_DEVICE_NOTES.md` section 12) |
-| B7 | DTS always re-encoded to E-AC-3; plx-native feeds DTS core when the codec table and `/etc/gst/gstcool.conf` list a decoder (`devcaps.rs:486-560`) | Read both files on the G4 | Feed DTS as is when supported |
+| B7 | DTS always re-encoded to E-AC-3; plx-native feeds DTS core when the codec table and `/etc/gst/gstcool.conf` list a decoder (`devcaps.rs:486-560`) | Read both files on the G4 (done 2026-12-25: `dts_audiodec=290`, DTS 6 channels listed) | Feed DTS as is when supported (not done) |
 | B8 | Background handling done by both the plugin (`releaseInBackground`) and Plezy (`lifecycle.dart:283-330`) | Suspend and resume during playback | `releaseInBackground: false` if Plezy's handling suffices |
 | B9 | mbedtls uses software AES on 32-bit ARM | CPU on a high-bitrate 4K remux over https | |
 
