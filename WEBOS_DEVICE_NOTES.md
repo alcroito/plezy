@@ -620,12 +620,16 @@ size)`. The plugin's Dart `debugPrint` lines do not reach `plezy_native.log`; lo
 
 - **Selection** (`lib/mpv/player/platform/player_webos.dart`, `WebosFeedMode`): `PlayerWebos` opens
   a direct-play video (not HLS, not live, not audio-only) through the plugin when the server's media
-  info reports Dolby Vision profile 5, 7 or 8 (`displayCriteria.doviProfile`). Everything else uses
-  LG's player (NDL).
+  info reports Dolby Vision profile 5, 7 or 8 (`displayCriteria.doviProfile`), or when the audio
+  track it starts with is DTS or TrueHD (the plugin converts it to E-AC-3 5.1). Everything else uses
+  LG's player (NDL). Before 2026-12-25 DTS and TrueHD on Plex always used the server's Direct Stream.
+  The DTS route is covered by unit tests only, not yet played on a TV. The G4 lists `dts_audiodec=290`
+  in `/etc/gst/gstcool.conf` and DTS (6 channels) in umediaserver's codec table, no TrueHD; whether
+  LG's player then plays DTS in MKV is not tested.
 - **Mode file**: `appdata/native_player_mode` next to `plezy_runtime.log`, read at each open.
   `off`: never use the plugin. `hdr`: Dolby Vision plus any HDR, a fallback for metadata without the
   Dolby Vision fields (see the ether notes below for when that can happen). `all`: every direct-play video. Anything else, or no
-  file: Dolby Vision only.
+  file: Dolby Vision, and DTS / TrueHD audio.
 
   ```bash
   APP=/media/developer/apps/usr/palm/applications/com.edde746.plezy
@@ -633,7 +637,8 @@ size)`. The plugin's Dart `debugPrint` lines do not reach `plezy_native.log`; lo
   ```
 - **Fallback**: if the plugin fails to open, or reports an error later, the same file reopens with
   LG's player at the current position, and that URI stays on LG's player for the session's later
-  opens. Not for Dolby Vision profile 5: LG's player would show it with wrong colours, so playback
+  opens. With DTS or TrueHD audio on Plex it reopens as a Direct Stream instead (also with mode `off`).
+  Not for Dolby Vision profile 5: LG's player would show it with wrong colours, so playback
   ends with the plugin's error instead (`not falling back` in the log). `setHdrInfo` is not sent
   when Dolby Vision is declared (as plx-native); the knob `hdr_info_dv=1` in the app's
   `/tmp/webos_native_player.conf` sends it. Review and fixes: `WEBOS_DOLBY_VISION_REVIEW.md`. If `libplayerAPIs.so.1` cannot be loaded the error is `player_unavailable`.

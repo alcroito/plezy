@@ -1,3 +1,4 @@
+import '../mpv/player/platform/player_webos.dart';
 import '../mpv/player/platform/webos_subtitle_engine.dart';
 import 'dart:async';
 import '../utils/isolate_helper.dart';
@@ -3923,12 +3924,6 @@ class PlexClient
   /// option. Only an explicit refusal gates Plex direct play; a device the
   /// hardware probe reports without a decoder still direct-plays, as it
   /// always has on Plex.
-  static bool _isWebosUnsupportedAudioCodec(String? rawCodec) {
-    if (rawCodec == null) return false;
-    final c = rawCodec.trim().toLowerCase();
-    return c.contains('dts') || c == 'dca' || c.contains('truehd') || c == 'mlp';
-  }
-
   Future<bool> _sourceCodecRefused(
     PlexVideoPlaybackData data,
     PlaybackInitializationOptions options,
@@ -3953,8 +3948,8 @@ class PlexClient
           audioTracks.where((a) => a.id == targetAudioId).firstOrNull ??
           audioTracks.where((a) => a.selected).firstOrNull ??
           audioTracks.first;
-      if (_isWebosUnsupportedAudioCodec(targetAudio.codec) ||
-          _isWebosUnsupportedAudioCodec(targetAudio.displayTitle)) {
+      if (WebosFeedMode.read() == WebosFeedMode.off &&
+          PlayerWebos.isUnsupportedAudio(targetAudio.codec, targetAudio.displayTitle)) {
         appLogger.i(
           '[WebOS-Audio] Audio codec "${targetAudio.codec}" (${targetAudio.displayTitle}) is unsupported by webOS NDL Direct Play; using Direct Stream (Video Copy + AAC Audio)',
         );

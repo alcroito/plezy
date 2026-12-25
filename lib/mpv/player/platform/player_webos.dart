@@ -87,7 +87,8 @@ class _WebosHoleLayer extends Layer {
 enum WebosFeedMode {
   off,
 
-  /// Dolby Vision profiles 5, 7 and 8, as the server reports them.
+  /// Dolby Vision profiles 5, 7 and 8, as the server reports them, and any video that starts with
+  /// DTS or TrueHD audio.
   dolbyVision,
 
   /// Also any HDR video, for metadata without the Dolby Vision fields (e.g. an unprobed file).
@@ -414,7 +415,8 @@ class PlayerWebos extends PlayerBase {
   // Jellyfin tracks use id == index and may carry an ordinal fallback, so only Plex indexes are trusted.
   bool _hasRealStreamIndex(MediaAudioTrack a) => a.index != null && a.id != a.index;
 
-  static bool _isWebosUnsupportedAudio(String? codec, String? title) {
+  /// Audio LG's player cannot be relied on to decode; the native player converts it to E-AC-3.
+  static bool isUnsupportedAudio(String? codec, String? title) {
     bool matches(String? raw) {
       final lower = raw?.trim().toLowerCase() ?? '';
       return lower.contains('dts') || lower == 'dca' || lower.contains('truehd') || lower == 'mlp';
@@ -427,6 +429,19 @@ class PlayerWebos extends PlayerBase {
   int? get _requestedAudioStreamId {
     final registry = WebosDirectStreamFallbackRegistry.instance;
     return registry.hasSessionFor(_lastResolvedUri) ? registry.activeAudioStreamId : null;
+  }
+
+  int _requestedAudioIndex(List<MediaAudioTrack> tracks) {
+    final requestedId = _activeHlsAudioStreamId ?? _requestedAudioStreamId;
+    final byId = tracks.indexWhere((a) => a.id == requestedId);
+    return byId >= 0 ? byId : tracks.indexWhere((a) => a.selected);
+  }
+
+  bool get _startsWithUnsupportedAudio {
+    final tracks = _pendingMediaInfo?.audioTracks ?? const <MediaAudioTrack>[];
+    if (tracks.isEmpty) return false;
+    final track = tracks[max(0, _requestedAudioIndex(tracks))];
+    return isUnsupportedAudio(track.codec, track.displayTitle);
   }
 
   List<Map<String, dynamic>> _buildTrackListEntries(List<SubtitleTrack>? externalSubtitles) {
@@ -452,9 +467,7 @@ class PlayerWebos extends PlayerBase {
     final info = _pendingMediaInfo;
     final audioTracks = info?.audioTracks ?? const <MediaAudioTrack>[];
     if (audioTracks.isNotEmpty) {
-      final requestedId = _activeHlsAudioStreamId ?? _requestedAudioStreamId;
-      var initialIdx = audioTracks.indexWhere((a) => a.id == requestedId);
-      if (initialIdx < 0) initialIdx = audioTracks.indexWhere((a) => a.selected);
+      final initialIdx = _requestedAudioIndex(audioTracks);
       if (_isCurrentStreamHls) _activeHlsAudioStreamId = audioTracks[max(0, initialIdx)].id;
       for (var i = 0; i < audioTracks.length; i++) {
         final a = audioTracks[i];
@@ -668,6 +681,20 @@ class PlayerWebos extends PlayerBase {
         return sourceId;
       }
       appLogger.w('[WebOS-Feed] Falling back to the TV player for sourceId=$sourceId');
+    }
+
+    final registry = WebosDirectStreamFallbackRegistry.instance;
+    if (!isHls && !isLive && !audioOnly && _startsWithUnsupportedAudio && registry.hasSessionFor(resolvedUri)) {
+      final dsUrl = await registry.obtainDirectStreamUrl(markUnseekable: false);
+      if (_isClosed || _currentSourceId != sourceId) return null;
+      if (dsUrl != null && dsUrl.isNotEmpty) {
+        appLogger.i('[WebOS-Audio] DTS/TrueHD without the native player; using Direct Stream');
+        resolvedUri = _resolveUrlWithHeaders(dsUrl, media.headers);
+        _lastResolvedUri = resolvedUri;
+        isHls = true;
+        _isCurrentStreamHls = true;
+        _activeHlsAudioStreamId = registry.activeAudioStreamId;
+      }
     }
 
     final payloadJson = sourceStart.inMilliseconds > 0
@@ -931,7 +958,9 @@ class PlayerWebos extends PlayerBase {
     final criteria = _pendingMediaInfo?.displayCriteria;
     final profile = criteria?.doviProfile ?? 0;
     final dolbyVision = profile == 5 || profile == 7 || profile == 8;
-    switch (WebosFeedMode.read()) {
+    final mode = WebosFeedMode.read();
+    if (mode != WebosFeedMode.off && !dolbyVision && _startsWithUnsupportedAudio) return 'DTS/TrueHD audio';
+    switch (mode) {
       case WebosFeedMode.off:
         return null;
       case WebosFeedMode.dolbyVision:
@@ -1868,7 +1897,7 @@ class PlayerWebos extends PlayerBase {
     final meta = _audioIdToMeta[track.id];
     final needsDirectStream = _isCurrentStreamHls
         ? _isHotSwapping || streamId != _activeHlsAudioStreamId
-        : _isWebosUnsupportedAudio(meta?.codec ?? track.codec, meta?.title ?? track.title);
+        : isUnsupportedAudio(meta?.codec ?? track.codec, meta?.title ?? track.title);
     if (hasDirectStream && needsDirectStream) {
       appLogger.i('[WebOS-Audio] Switching to Direct Stream audio streamId=$streamId (${meta?.codec}, ${meta?.title})');
       final swapped = await _hotSwapToDirectStream(

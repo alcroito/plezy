@@ -155,3 +155,12 @@ TODO:
 | 4f9879a3d auto-skip keyframe loop, Back exit dialog, no scroll volume | f33e95655 | seek check: 10 s threshold and snap-back tolerance plus this branch's gate and 3 s window |
 
 Not yet tested on a TV beyond start-up and one direct play.
+
+## Applied on 2026-12-25 (parts only)
+
+| Upstream | Commit here | Notes |
+| --- | --- | --- |
+| 46bff57ee subtitle flash after seeks, clock sync, `sub-delay`, DefaultDuration | 0b2158359 | without libass; includes the clock's keyframe snap-back from 4e8054066 |
+| d188716e6 audio track selection in Direct Stream | 2048ef9be | audio parts for Plex only; no libass, build or Jellyfin changes |
+
+Not yet tested on a TV.

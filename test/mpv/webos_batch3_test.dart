@@ -333,6 +333,14 @@ void main() {
         expect(requested, [503]);
       });
 
+      test('starting with DTS uses a Direct Stream when the native player cannot open the file', () async {
+        final (player, requested) = await openWith(source, audioId: 503);
+        expect(requested, [503]);
+        expect(fakePlatform.createdDataSources.single.uri, contains('audio=503'));
+        expect(player.state.track.audio?.id, 'a_503');
+        expect(WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable('rk_audio'), isFalse);
+      });
+
       test('a session left over from another server is not used', () async {
         final (player, requested) = await openWith(source, audioId: 501, raw: 'http://other.local/old.mkv');
         await player.selectAudioTrack(track(player, 'a_503'));
