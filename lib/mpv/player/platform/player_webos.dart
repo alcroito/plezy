@@ -154,6 +154,14 @@ class PlayerWebos extends PlayerBase {
   /// only registered for the subtitles and never opened, so the server does not convert the video.
   String? _serverStreamUrl;
   bool _serverSessionRequested = false;
+  DateTime? _serverSessionAt;
+
+  /// Target of a seek LG's player has not reached yet. Until then it plays on from its buffer and
+  /// reports the old position.
+  int? _seekHoldMs;
+  int _seekHoldTicks = 0;
+  int _lastRawPositionMs = 0;
+  final Stopwatch _sinceRawPosition = Stopwatch();
   WebosServerSubtitleStream? _serverSubtitles;
   String? _serverSubtitleFailure;
   DateTime? _readerBehindSince;
@@ -655,20 +663,20 @@ class PlayerWebos extends PlayerBase {
     if (url != null || _isCurrentStreamHls) return WebosServerSubtitleStream.servesUrl(url);
     return _textureId != null &&
         _native == null &&
+        WebosDirectStreamFallbackRegistry.instance.canServeSubtitles &&
         WebosDirectStreamFallbackRegistry.instance.hasSessionFor(_lastResolvedUri);
   }
 
-  /// Registers a session for the subtitles of a Direct Play. Only once the picture runs: ether takes
-  /// a session that ends before that for a failed start and forces a transcode on the next play.
+  /// Registers a session for the subtitles of a Direct Play, once the picture runs.
   Future<void> _requestServerSession() async {
     if (_serverSessionRequested || !_ndlPositionKnown) return;
     _serverSessionRequested = true;
     final sourceId = _currentSourceId;
-    final registry = WebosDirectStreamFallbackRegistry.instance..burnSubtitleStreamId = null;
-    final url = await registry.obtainDirectStreamUrl(markUnseekable: false);
+    final url = await WebosDirectStreamFallbackRegistry.instance.obtainSubtitleSessionUrl();
     if (_isClosed || _currentSourceId != sourceId || _isCurrentStreamHls) return;
     if (WebosServerSubtitleStream.servesUrl(url)) {
       _serverStreamUrl = _resolveUrlWithHeaders(url!, _lastHeaders);
+      _serverSessionAt = DateTime.now();
     } else {
       appLogger.w('[WebOS-Sub] No server session for subtitles; reading them from the file');
       _serverSubtitleFailure = 'no session';
@@ -704,6 +712,20 @@ class PlayerWebos extends PlayerBase {
       onCues: _refreshActiveSubtitleCues,
       onUnavailable: (reason) {
         if (_isClosed || _currentSourceId != sourceId) return;
+        // The server drops the session when it is idle, for example after a long pause.
+        final sessionAt = _serverSessionAt;
+        if (!_isCurrentStreamHls &&
+            sessionAt != null &&
+            DateTime.now().difference(sessionAt) > const Duration(minutes: 1)) {
+          appLogger.i('[WebOS-Sub] Server subtitles stopped ($reason); asking for a new session');
+          _serverSubtitles?.dispose();
+          _serverSubtitles = null;
+          _serverStreamUrl = null;
+          _serverSessionAt = null;
+          _serverSessionRequested = false;
+          _syncServerSubtitles();
+          return;
+        }
         appLogger.w('[WebOS-Sub] No subtitles from the server ($reason); reading them from the file');
         _serverSubtitleFailure = reason;
         _syncServerSubtitles();
@@ -1021,7 +1043,7 @@ class PlayerWebos extends PlayerBase {
               break;
 
             case VideoEventType.bufferingEnd:
-              handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
+              if (_seekHoldMs == null) handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
               break;
 
             case VideoEventType.bufferingUpdate:
@@ -1425,6 +1447,7 @@ class PlayerWebos extends PlayerBase {
             }
           }
           _targetResumeStartMs = 0;
+          if (_holdsSeekTarget(posMs)) return;
           final firstPosition = posMs > 0 && !_ndlPositionKnown;
           if (firstPosition) _ndlPositionKnown = true;
           handlePropertyChange('time-pos', posMs / 1000.0, sourceId: sourceId);
@@ -1435,6 +1458,32 @@ class PlayerWebos extends PlayerBase {
         _posQueryInFlight = false;
       }
     });
+  }
+
+  /// Whether [posMs] is still the old playback while a seek loads. LG has arrived once its position
+  /// jumps to around the target; a keyframe can be up to 10 s before it.
+  bool _holdsSeekTarget(int posMs) {
+    final previousMs = _lastRawPositionMs;
+    final elapsedMs = _sinceRawPosition.elapsedMilliseconds;
+    _lastRawPositionMs = posMs;
+    _sinceRawPosition
+      ..reset()
+      ..start();
+    final target = _seekHoldMs;
+    if (target == null) return false;
+    final jumped = posMs < previousMs - 200 || posMs > previousMs + elapsedMs * state.rate + 700;
+    final nearTarget = posMs >= target - 12000 && posMs <= target + 4500;
+    final arrived = (posMs - target).abs() <= 1500 || (jumped && nearTarget);
+    if (!arrived && ++_seekHoldTicks * 90 < stuckSeekLimit.inMilliseconds) return true;
+    appLogger.i('[WebOS-NDL] Seek to ${target}ms ${arrived ? 'arrived' : 'gave up'} at ${posMs}ms after ~${_seekHoldTicks * 90}ms');
+    _endSeekHold();
+    return false;
+  }
+
+  void _endSeekHold() {
+    if (_seekHoldMs == null) return;
+    _seekHoldMs = null;
+    handlePropertyChange('paused-for-cache', false, sourceId: _currentSourceId);
   }
 
   void _syncPositionTimerState() {
@@ -1453,6 +1502,9 @@ class PlayerWebos extends PlayerBase {
     if (sourceId != null && _currentSourceId != sourceId) return;
     if (emitProperty) {
       handlePropertyChange('pause', !isPlaying, sourceId: sourceId ?? _currentSourceId);
+    }
+    if (_seekHoldMs != null) {
+      handlePropertyChange('paused-for-cache', isPlaying, sourceId: sourceId ?? _currentSourceId);
     }
     WebosSubtitleClock.instance.setPlaying(isPlaying);
     _mkvExtractor?.setPaused(!isPlaying);
@@ -1512,6 +1564,11 @@ class PlayerWebos extends PlayerBase {
   void _refreshActiveSubtitleCues() {
     if (_isClosed) return;
     if (_burnedSubTrackId != null) {
+      if (activeSubtitleCues.value.isNotEmpty) activeSubtitleCues.value = const [];
+      return;
+    }
+    if (_seekHoldMs != null && state.playing) {
+      // The picture is still the old one.
       if (activeSubtitleCues.value.isNotEmpty) activeSubtitleCues.value = const [];
       return;
     }
@@ -1746,6 +1803,8 @@ class PlayerWebos extends PlayerBase {
     _serverSubtitleFailure = null;
     _serverStreamUrl = null;
     _serverSessionRequested = false;
+    _serverSessionAt = null;
+    _seekHoldMs = null;
     _readerBehindSince = null;
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
@@ -1831,6 +1890,7 @@ class PlayerWebos extends PlayerBase {
       _isCurrentStreamHls = true;
       _activeHlsAudioStreamId = audioStreamId;
       _saw702Error = false;
+      _endSeekHold();
       _targetResumeStartMs = targetPosMs;
       _openStartedAt = DateTime.now();
       WebosSubtitleClock.instance.notifySeek(targetPosMs, holdBlankUntilTick: true);
@@ -1928,7 +1988,7 @@ class PlayerWebos extends PlayerBase {
               handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
               break;
             case VideoEventType.bufferingEnd:
-              handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
+              if (_seekHoldMs == null) handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
               break;
             case VideoEventType.bufferingUpdate:
               if (event.buffered != null && event.buffered!.isNotEmpty) {
@@ -2004,7 +2064,7 @@ class PlayerWebos extends PlayerBase {
   Future<void> seek(Duration position) async {
     final target = sourcePositionFor(position);
     final targetMs = target.inMilliseconds;
-    final preSeekMs = sourcePositionFor(currentPosition).inMilliseconds;
+    final preSeekMs = _seekHoldMs != null ? _lastRawPositionMs : sourcePositionFor(currentPosition).inMilliseconds;
     WebosSubtitleClock.instance.notifySeek(targetMs, holdBlankUntilTick: state.playing);
 
     final native = _native;
@@ -2026,6 +2086,14 @@ class PlayerWebos extends PlayerBase {
     final seekGen = ++_seekGeneration;
     _lastSeekTargetMs = targetMs;
     _lastSeekAt = DateTime.now();
+
+    if (_ndlPositionKnown) {
+      if (_seekHoldMs == null) _lastRawPositionMs = preSeekMs;
+      _seekHoldMs = targetMs;
+      _seekHoldTicks = 0;
+      if (state.playing) handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
+      _refreshActiveSubtitleCues();
+    }
 
     await runSeek(position, () async {
       if (_isClosed || _currentSourceId != sourceId || _seekGeneration != seekGen || _textureId != texId) {
@@ -2062,7 +2130,9 @@ class PlayerWebos extends PlayerBase {
                   _seekGeneration != seekGen ||
                   _textureId != texId ||
                   _saw702Error ||
-                  _isHotSwapping) {
+                  _isHotSwapping ||
+                  !state.playing) {
+                // While paused LG keeps the old position, which says nothing about the seek.
                 break;
               }
               try {

@@ -868,18 +868,30 @@ forced transcode, and PGS in MKVs without a Cues index.
 Why step 1 exists: with only the file reader, a 43 Mbit/s remux needed 5.3 MB/s for the reader, which
 got 6-7 MB/s and starts 10 s behind after each seek. Subtitles flashed up late or never showed.
 
-**Direct Play** (2026-12-25) uses steps 1 and 2 as well. Plezy registers a session with the same
-decision request as a later switch to the server's stream, but never opens its `start.m3u8`, so the
-server converts nothing. It does so only after LG reports a real position: ether takes a session that
-ends before a picture, or a narrower request after one, for a failed start and then forces a transcode
-(`startup_recovery.go`). Reason: on the TV's Wi-Fi (about 50 Mbit/s) the file reader took almost half
-the bandwidth of a 46 Mbit/s remux and the video stalled.
+**Direct Play** (2026-12-25) uses steps 1 and 2 as well. Plezy registers a session with a decision
+request once the picture runs, but never opens its `start.m3u8`, so the server converts nothing. The
+session has its own client id (`<id>-subtitles`): ether links progress reports to sessions by client,
+and under Plezy's own id it refused to save the watch position ("no playback delivered"). When the
+server drops the idle session, Plezy registers a new one.
+
+Reason: the TV is on 2.4 GHz Wi-Fi (117 Mbit/s link) and gets about 50 Mbit/s, on the LAN as well as
+from the internet (measured with curl on 2026-12-25). The file reader took almost half of that next to
+a 46 Mbit/s remux and the video stalled.
+
+**Seeking**: LG plays on from its buffer and reports the old position until the target is loaded, for
+several seconds on that remux. Plezy keeps showing the target, reports buffering and hides subtitles
+until the position jumps near it (12 s limit). While paused LG's position does not change, so the stuck
+check stops there. The old picture and sound still run on; stopping them needs a trial on the TV.
+
+**Heavy karaoke**: the opening of that title sent 17 MB of subtitle text in one request, with 194 lines
+starting within one second. The log lines `Parsed N server lines` and `N slow frames` show whether
+parsing or drawing is the slow part.
 
 **Resume position**: LG reports exactly 0 until the resume point is loaded (over 10 s on that remux).
 Plezy ignores that 0; before, it drew the subtitles of the opening and sent 0:00 as watch position.
 
-On the TV: step 1 on the server's stream worked (first lines after 0.4 s, video copied), and the resume
-fix worked. Step 1 in Direct Play and the 12 s seek limit have unit tests only.
+On the TV: step 1 worked on the server's stream and in Direct Play (first lines after about 0.5 s), and
+the resume fix worked. The own client id and the seek handling have unit tests only.
 
 **Audio tracks on the server's stream** (2026-12-25, from `d188716e6`): the stream carries one audio
 track, so picking another reopens it at the current position with that track

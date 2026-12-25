@@ -258,10 +258,15 @@ class WebosServerSubtitleStream {
     _flushTimer?.cancel();
     _flushTimer = null;
     if (gen != _generation || _pending.isEmpty) return;
-    final added = WebosSubtitleParser.parseAss(
-      '$_header${_pending.join('\n')}',
-      firstReadOrder: _readOrder,
-    ).cues;
+    final script = '$_header${_pending.join('\n')}';
+    final parsing = Stopwatch()..start();
+    final added = WebosSubtitleParser.parseAss(script, firstReadOrder: _readOrder).cues;
+    if (parsing.elapsedMilliseconds >= 50) {
+      appLogger.i(
+        '[WebOS-Sub] Parsed ${_pending.length} server lines (${script.length ~/ 1024} kB) in '
+        '${parsing.elapsedMilliseconds}ms, up to ${added.lastOrNull?.startMs}ms, playback at ${_positionMs()}ms',
+      );
+    }
     _readOrder += _pending.length;
     _pending.clear();
     if (added.isEmpty) return;

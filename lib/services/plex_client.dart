@@ -2878,6 +2878,7 @@ class PlexClient
     MediaSubtitleTrack? selectedSubtitleTrack,
     int? partId,
     bool withholdDirectPlay = false,
+    String? clientIdentifier,
   }) async {
     try {
       await selectSubtitleStreamForBurn(partId: partId, track: selectedSubtitleTrack);
@@ -2892,6 +2893,7 @@ class PlexClient
         selectedSubtitleTrack: selectedSubtitleTrack,
         useTsFallbackTarget: useTsFallbackTarget,
         withholdDirectPlay: withholdDirectPlay,
+        clientIdentifier: clientIdentifier,
       );
 
       final primary = await _runTranscodeDecision(
@@ -3014,7 +3016,11 @@ class PlexClient
     final decisionResponse = await _http.get(
       decisionEndpoint,
       queryParameters: allParams,
-      headers: const {'Accept-Language': 'en', 'Accept': 'application/json'},
+      headers: {
+        'Accept-Language': 'en',
+        'Accept': 'application/json',
+        'X-Plex-Client-Identifier': ?allParams['X-Plex-Client-Identifier'],
+      },
     );
 
     final decisionBody = decisionResponse.data?.toString() ?? '<empty>';
@@ -3090,6 +3096,7 @@ class PlexClient
     MediaSubtitleTrack? selectedSubtitleTrack,
     bool useTsFallbackTarget = false,
     bool withholdDirectPlay = false,
+    String? clientIdentifier,
   }) {
     final isOriginal = preset.isOriginal;
     final selectedInternalSubtitle = _selectedInternalSubtitleForHls(selectedSubtitleTrack);
@@ -3158,6 +3165,7 @@ class PlexClient
       'X-Plex-Language': 'en',
       'X-Plex-Client-Profile-Name': 'Generic',
       ..._transcodeClientParams(),
+      'X-Plex-Client-Identifier': ?clientIdentifier,
     };
   }
 
@@ -3792,6 +3800,25 @@ class PlexClient
               return '${config.baseUrl}${res.startPath}'.withPlexToken(config.token);
             }
             return null;
+          },
+          buildSubtitleSessionUrl: () async {
+            final suffix = '${DateTime.now().millisecondsSinceEpoch}';
+            final res = await buildTranscodeStartPath(
+              ratingKey: options.metadata.id,
+              mediaIndex: data.selectedMediaIndex,
+              partIndex: data.selectedPartIndex,
+              preset: options.qualityPreset,
+              sessionIdentifier: 'webos-subs-sess-$suffix',
+              transcodeSessionId: 'webos-subs-trans-$suffix',
+              audioStreamId: defaultAudioId,
+              partId: data.mediaInfo?.partId,
+              withholdDirectPlay: true,
+              // ether matches progress to sessions by client. Under Plezy's own id this session, whose
+              // video is never fetched, would stop it from saving the watch position.
+              clientIdentifier: '${config.clientIdentifier}-subtitles',
+            );
+            final path = res.startPath;
+            return path == null ? null : '${config.baseUrl}$path'.withPlexToken(config.token);
           },
         );
       }

@@ -252,8 +252,8 @@ void main() {
     return _Server(http);
   }
 
-  Future<void> until(bool Function() done, String what) async {
-    for (var i = 0; i < 200; i++) {
+  Future<void> until(bool Function() done, String what, {int seconds = 4}) async {
+    for (var i = 0; i < seconds * 50; i++) {
       if (done()) return;
       await Future<void>.delayed(const Duration(milliseconds: 20));
     }
@@ -273,6 +273,10 @@ void main() {
       buildDirectStreamUrl: (_, burnId) async {
         burned.add(burnId);
         return '${server.origin}$_start?session=s2&burn=$burnId';
+      },
+      buildSubtitleSessionUrl: () async {
+        burned.add(null);
+        return '${server.origin}$_start?session=subs';
       },
     );
     final player = PlayerWebos(platformOverride: platform);
@@ -401,9 +405,38 @@ void main() {
     platform.onSeekTo = (_, target) async {
       Timer(const Duration(seconds: 5), () => platform.currentPosition = target);
     };
-    await player.seek(const Duration(seconds: 40));
+    unawaited(player.seek(const Duration(seconds: 40)));
+    // LG plays on from its buffer and reports the old position meanwhile.
+    platform.currentPosition = const Duration(seconds: 61);
+    await Future<void>.delayed(const Duration(seconds: 1));
+    expect(player.state.position, const Duration(seconds: 40));
+    expect(player.currentPosition, const Duration(seconds: 40));
+    expect(player.state.buffering, isTrue);
+    expect(player.activeSubtitleCues.value, isEmpty);
+
+    await until(() => platform.currentPosition == const Duration(seconds: 40), 'the seek', seconds: 6);
+    platform.currentPosition = const Duration(seconds: 36);
+    await until(() => player.state.position == const Duration(seconds: 36), 'the keyframe before the target');
+    expect(player.state.buffering, isFalse);
     expect(platform.createdDataSources, hasLength(1));
     expect(WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable('rk'), isFalse);
+  }));
+
+  test('pausing while a seek loads does not switch to the server stream', () => real(() async {
+    PlayerWebos.stuckSeekLimit = const Duration(seconds: 1);
+    addTearDown(() => PlayerWebos.stuckSeekLimit = const Duration(seconds: 12));
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    final (player, _) = await play(server, position: const Duration(seconds: 60), directPlay: true);
+    await until(() => player.state.position == const Duration(seconds: 60), 'the first position');
+    platform.onSeekTo = (_, _) async {};
+    final seek = player.seek(const Duration(seconds: 40));
+    await player.pause();
+    await seek;
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    expect(platform.createdDataSources, hasLength(1));
+    expect(player.state.position, const Duration(seconds: 40));
+    expect(player.state.buffering, isFalse);
   }));
 
   test('the resume position is kept while the TV player still reports 0', () => real(() async {

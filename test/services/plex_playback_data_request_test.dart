@@ -930,6 +930,7 @@ void main() {
 
   group('Direct Stream of an unseekable MKV', () {
     final registry = WebosDirectStreamFallbackRegistry.instance;
+    http.Request? lastDecision;
 
     Future<(PlaybackInitializationResult, String?)> openWithSubtitle(String codec) async {
       registry.debugReset();
@@ -974,7 +975,7 @@ void main() {
               ],
             });
           case '/video/:/transcode/universal/decision':
-            decision = request;
+            decision = lastDecision = request;
             return json({
               'generalDecisionCode': 1001,
               'transcodeDecisionCode': 1001,
@@ -1014,6 +1015,18 @@ void main() {
       expect(subtitles, 'burn');
       expect(result.primarySubtitleBurnedByServer, isTrue);
       expect(registry.burnSubtitleStreamId, 401);
+    });
+
+    test('a session for Direct Play subtitles runs under its own client id', () async {
+      await openWithSubtitle('ass');
+      final ownId = lastDecision!.url.queryParameters['X-Plex-Client-Identifier'];
+      final url = Uri.parse((await registry.obtainSubtitleSessionUrl())!);
+      final id = url.queryParameters['X-Plex-Client-Identifier'];
+      expect(id, '$ownId-subtitles');
+      expect(lastDecision!.url.queryParameters['X-Plex-Client-Identifier'], id);
+      final headers = {for (final e in lastDecision!.headers.entries) e.key.toLowerCase(): e.value};
+      expect(headers['x-plex-client-identifier'], id);
+      expect(url.queryParameters['session'], isNot('transcode-id'));
     });
   });
 

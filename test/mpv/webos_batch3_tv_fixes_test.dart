@@ -406,8 +406,10 @@ void main() {
       expect(webosPlayer.textureId, 1);
 
       // Case C: Genuine unseekable MKV where 10s -> 90s ignores seek and stays stuck at 10.4s -> hot-swaps!
-      webosPlayer.handlePropertyChange('time-pos', 10.0);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
       fakePlatform.currentPosition = const Duration(seconds: 10);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      expect(webosPlayer.currentPosition, const Duration(seconds: 10));
       fakePlatform.onSeekTo = (texId, pos) async {
         fakePlatform.currentPosition = const Duration(milliseconds: 10400);
       };

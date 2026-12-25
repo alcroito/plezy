@@ -55,6 +55,7 @@ class WebosDirectStreamFallbackRegistry {
   /// The embedded subtitle the server has to draw into the picture, null while Plezy draws it.
   int? burnSubtitleStreamId;
   Future<String?> Function(int? audioStreamId, int? burnSubtitleStreamId)? _buildDirectStreamUrlCallback;
+  Future<String?> Function()? _buildSubtitleSessionUrlCallback;
 
   /// Items without a Cues index: the subtitle reader would have to read the file from the start.
   final Set<String> _unindexedKeys = {};
@@ -111,6 +112,7 @@ class WebosDirectStreamFallbackRegistry {
     lastHeaders = null;
     activeAudioStreamId = null;
     _buildDirectStreamUrlCallback = null;
+    _buildSubtitleSessionUrlCallback = null;
   }
 
   void registerActiveSession({
@@ -118,6 +120,7 @@ class WebosDirectStreamFallbackRegistry {
     required String? rawMkvUrl,
     required Map<String, String>? headers,
     required Future<String?> Function(int? audioStreamId, int? burnSubtitleStreamId) buildDirectStreamUrl,
+    Future<String?> Function()? buildSubtitleSessionUrl,
     int? initialAudioStreamId,
   }) {
     activeRatingKey = ratingKey;
@@ -126,6 +129,19 @@ class WebosDirectStreamFallbackRegistry {
     activeAudioStreamId = initialAudioStreamId;
     burnSubtitleStreamId = null;
     _buildDirectStreamUrlCallback = buildDirectStreamUrl;
+    _buildSubtitleSessionUrlCallback = buildSubtitleSessionUrl;
+  }
+
+  bool get canServeSubtitles => _buildSubtitleSessionUrlCallback != null;
+
+  /// A server session that only delivers subtitles next to a Direct Play.
+  Future<String?> obtainSubtitleSessionUrl() async {
+    try {
+      return await _buildSubtitleSessionUrlCallback?.call();
+    } catch (e) {
+      appLogger.w('[WebOS-Sub] Could not register a subtitle session: ${e.runtimeType}');
+      return null;
+    }
   }
 
   bool isKnownUnseekable(String? ratingKey) {
@@ -6052,6 +6068,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
   void initState() {
     super.initState();
     _vsyncTicker = createTicker(_onVsyncTick);
+    SchedulerBinding.instance.addTimingsCallback(_onFrameTimings);
     widget.activeCues.addListener(_onActiveCuesChanged);
     widget.styleConfig.addListener(_onStyleChanged);
     WebosSubtitleClock.instance.addListener(_onClockChanged);
@@ -6082,6 +6099,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     WebosMkvSubtitleExtractor.pgsImageRevision.removeListener(_onPgsImageDecoded);
     _cancelBoundaryTimer();
     WebosSubtitleOverlay.debugTickerActive = false;
+    SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
     _vsyncTicker?.dispose();
     _animTickNotifier.dispose();
     super.dispose();
@@ -6136,6 +6154,31 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
       _effectiveEndSig = [for (final c in raw) c.endMs];
     }
     return _effectiveEndMs;
+  }
+
+  int _slowFrames = 0;
+  int _worstBuildMs = 0;
+  int _worstRasterMs = 0;
+  int _mostCues = 0;
+  final Stopwatch _sinceSlowFrameLog = Stopwatch()..start();
+
+  /// Logs how long frames with visible subtitles take, at most every 5 s and only when some are slow.
+  void _onFrameTimings(List<FrameTiming> timings) {
+    if (_visibleSorted.isEmpty && _slowFrames == 0) return;
+    for (final t in timings) {
+      if (t.buildDuration.inMilliseconds + t.rasterDuration.inMilliseconds < 80) continue;
+      _slowFrames++;
+      _worstBuildMs = math.max(_worstBuildMs, t.buildDuration.inMilliseconds);
+      _worstRasterMs = math.max(_worstRasterMs, t.rasterDuration.inMilliseconds);
+      _mostCues = math.max(_mostCues, _visibleSorted.length);
+    }
+    if (_slowFrames == 0 || _sinceSlowFrameLog.elapsedMilliseconds < 5000) return;
+    appLogger.i(
+      '[WebOS-Sub] $_slowFrames slow frames, up to ${_worstBuildMs}ms build and ${_worstRasterMs}ms raster, '
+      '$_mostCues cues visible',
+    );
+    _slowFrames = _worstBuildMs = _worstRasterMs = _mostCues = 0;
+    _sinceSlowFrameLog.reset();
   }
 
   void _cancelBoundaryTimer() {
