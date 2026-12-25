@@ -355,6 +355,27 @@ void main() {
     expect(burned, [401]);
   }));
 
+  test('the resume position is kept while the TV player still reports 0', () => real(() async {
+    final player = PlayerWebos(platformOverride: platform);
+    addTearDown(() async => player.dispose());
+    platform.currentPosition = Duration.zero;
+    await player.open(Media('http://127.0.0.1:1/movie.mp4', start: const Duration(seconds: 106)));
+    platform.emitEvent(1, VideoEvent(eventType: VideoEventType.initialized, duration: const Duration(minutes: 20)));
+    platform.emitEvent(1, VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: true));
+    await Future<void>.delayed(const Duration(milliseconds: 4500));
+    expect(player.state.position, const Duration(seconds: 106));
+    platform.currentPosition = const Duration(seconds: 107);
+    await until(() => player.state.position == const Duration(seconds: 107), 'the real position');
+
+    // A player that ignored the resume point and plays from the start is still followed.
+    await player.open(Media('http://127.0.0.1:1/movie.mp4', start: const Duration(seconds: 106)));
+    platform.currentPosition = const Duration(seconds: 3);
+    platform.emitEvent(2, VideoEvent(eventType: VideoEventType.initialized, duration: const Duration(minutes: 20)));
+    platform.emitEvent(2, VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: true));
+    await Future<void>.delayed(const Duration(milliseconds: 4200));
+    await until(() => player.state.position == const Duration(seconds: 3), 'the position from the start');
+  }));
+
   group('WebosServerSubtitleStream', () {
     WebosServerSubtitleStream open(_Server server, {int Function()? position, List<String>? failures}) {
       final stream = WebosServerSubtitleStream.open(

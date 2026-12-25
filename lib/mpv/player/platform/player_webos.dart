@@ -1383,7 +1383,8 @@ class PlayerWebos extends PlayerBase {
           final posMs = pos.inMilliseconds;
           if (_targetResumeStartMs > 2000 && posMs < _targetResumeStartMs - 2000) {
             final elapsedMs = DateTime.now().difference(_openStartedAt ?? DateTime.now()).inMilliseconds;
-            if (elapsedMs < 4000) {
+            // LG reports 0 until the resume point is loaded, which can take over 10 s.
+            if (posMs == 0 || elapsedMs < 4000) {
               return;
             }
           }
