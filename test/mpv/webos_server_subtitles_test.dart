@@ -405,7 +405,7 @@ void main() {
     platform.onSeekTo = (_, target) async {
       Timer(const Duration(seconds: 5), () => platform.currentPosition = target);
     };
-    unawaited(player.seek(const Duration(seconds: 40)));
+    final seek = player.seek(const Duration(seconds: 40));
     // LG plays on from its buffer and reports the old position meanwhile.
     platform.currentPosition = const Duration(seconds: 61);
     await Future<void>.delayed(const Duration(seconds: 1));
@@ -417,9 +417,46 @@ void main() {
     await until(() => platform.currentPosition == const Duration(seconds: 40), 'the seek', seconds: 6);
     platform.currentPosition = const Duration(seconds: 36);
     await until(() => player.state.position == const Duration(seconds: 36), 'the keyframe before the target');
+    await seek;
     expect(player.state.buffering, isFalse);
     expect(platform.createdDataSources, hasLength(1));
     expect(WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable('rk'), isFalse);
+  }));
+
+  test('the spinner after a seek follows the buffering LG reports', () => real(() async {
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    final (player, _) = await play(server, position: const Duration(seconds: 60), directPlay: true);
+    await until(() => player.state.position == const Duration(seconds: 60), 'the first position');
+    await until(() => !player.state.buffering, 'the end of the initial loading');
+    void lg(VideoEventType type) => platform.emitEvent(1, VideoEvent(eventType: type));
+    platform.onSeekTo = (_, _) async {};
+    final seek = player.seek(const Duration(seconds: 40));
+
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(player.state.buffering, isFalse, reason: 'the old sound still plays');
+    lg(VideoEventType.bufferingStart);
+    expect(player.state.buffering, isTrue);
+
+    // LG plays for 30 ms and buffers again.
+    final spinner = <bool>[];
+    final sub = player.streams.buffering.listen(spinner.add);
+    lg(VideoEventType.bufferingEnd);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    lg(VideoEventType.bufferingStart);
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(spinner, isNot(contains(false)));
+    expect(player.state.buffering, isTrue);
+
+    // It goes away although LG has not reported the new position yet.
+    lg(VideoEventType.bufferingEnd);
+    await until(() => !player.state.buffering, 'the spinner to go', seconds: 1);
+    expect(player.state.position, const Duration(seconds: 40));
+    platform.currentPosition = const Duration(seconds: 39);
+    await until(() => player.state.position == const Duration(seconds: 39), 'the reported position');
+    expect(player.state.buffering, isFalse);
+    await sub.cancel();
+    await seek;
   }));
 
   test('pausing while a seek loads does not switch to the server stream', () => real(() async {

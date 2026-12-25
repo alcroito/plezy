@@ -162,6 +162,12 @@ class PlayerWebos extends PlayerBase {
   int _seekHoldTicks = 0;
   int _lastRawPositionMs = 0;
   final Stopwatch _sinceRawPosition = Stopwatch();
+
+  /// LG's own buffering state, which is when picture and sound really stop.
+  bool _lgBuffering = false;
+  bool _bufferedSinceSeek = false;
+  Timer? _bufferingSettleTimer;
+  Timer? _slowSeekTimer;
   WebosServerSubtitleStream? _serverSubtitles;
   String? _serverSubtitleFailure;
   DateTime? _readerBehindSince;
@@ -1039,11 +1045,11 @@ class PlayerWebos extends PlayerBase {
               break;
 
             case VideoEventType.bufferingStart:
-              handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
+              _onLgBuffering(true, sourceId);
               break;
 
             case VideoEventType.bufferingEnd:
-              if (_seekHoldMs == null) handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
+              _onLgBuffering(false, sourceId);
               break;
 
             case VideoEventType.bufferingUpdate:
@@ -1473,7 +1479,9 @@ class PlayerWebos extends PlayerBase {
     if (target == null) return false;
     final jumped = posMs < previousMs - 200 || posMs > previousMs + elapsedMs * state.rate + 700;
     final nearTarget = posMs >= target - 12000 && posMs <= target + 4500;
-    final arrived = (posMs - target).abs() <= 1500 || (jumped && nearTarget);
+    // After several quick seeks the old position can be close to the target by chance.
+    final settled = _bufferedSinceSeek || _seekHoldTicks * 90 >= 1000;
+    final arrived = (settled && (posMs - target).abs() <= 1500) || (jumped && nearTarget);
     if (!arrived && ++_seekHoldTicks * 90 < stuckSeekLimit.inMilliseconds) return true;
     appLogger.i('[WebOS-NDL] Seek to ${target}ms ${arrived ? 'arrived' : 'gave up'} at ${posMs}ms after ~${_seekHoldTicks * 90}ms');
     _endSeekHold();
@@ -1483,7 +1491,37 @@ class PlayerWebos extends PlayerBase {
   void _endSeekHold() {
     if (_seekHoldMs == null) return;
     _seekHoldMs = null;
-    handlePropertyChange('paused-for-cache', false, sourceId: _currentSourceId);
+    _slowSeekTimer?.cancel();
+    if (!_lgBuffering && !(_bufferingSettleTimer?.isActive ?? false)) {
+      handlePropertyChange('paused-for-cache', false, sourceId: _currentSourceId);
+    }
+  }
+
+  void _onLgBuffering(bool buffering, int? sourceId) {
+    _lgBuffering = buffering;
+    _bufferingSettleTimer?.cancel();
+    _slowSeekTimer?.cancel();
+    if (buffering) {
+      handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
+      return;
+    }
+    _bufferedSinceSeek = true;
+    final seekAt = _lastSeekAt;
+    if (seekAt == null || DateTime.now().difference(seekAt) > const Duration(seconds: 15)) {
+      handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
+      return;
+    }
+    // After a seek LG often plays for a few ms and then buffers a second time.
+    _bufferingSettleTimer = Timer(const Duration(milliseconds: 300), () {
+      if (_isClosed || _currentSourceId != sourceId) return;
+      handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
+    });
+  }
+
+  void _resetLgBuffering() {
+    _lgBuffering = false;
+    _bufferingSettleTimer?.cancel();
+    _slowSeekTimer?.cancel();
   }
 
   void _syncPositionTimerState() {
@@ -1504,7 +1542,7 @@ class PlayerWebos extends PlayerBase {
       handlePropertyChange('pause', !isPlaying, sourceId: sourceId ?? _currentSourceId);
     }
     if (_seekHoldMs != null) {
-      handlePropertyChange('paused-for-cache', isPlaying, sourceId: sourceId ?? _currentSourceId);
+      handlePropertyChange('paused-for-cache', isPlaying && _lgBuffering, sourceId: sourceId ?? _currentSourceId);
     }
     WebosSubtitleClock.instance.setPlaying(isPlaying);
     _mkvExtractor?.setPaused(!isPlaying);
@@ -1805,6 +1843,7 @@ class PlayerWebos extends PlayerBase {
     _serverSessionRequested = false;
     _serverSessionAt = null;
     _seekHoldMs = null;
+    _resetLgBuffering();
     _readerBehindSince = null;
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
@@ -1890,6 +1929,7 @@ class PlayerWebos extends PlayerBase {
       _isCurrentStreamHls = true;
       _activeHlsAudioStreamId = audioStreamId;
       _saw702Error = false;
+      _resetLgBuffering();
       _endSeekHold();
       _targetResumeStartMs = targetPosMs;
       _openStartedAt = DateTime.now();
@@ -1985,10 +2025,10 @@ class PlayerWebos extends PlayerBase {
               _refreshActiveSubtitleCues();
               break;
             case VideoEventType.bufferingStart:
-              handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
+              _onLgBuffering(true, sourceId);
               break;
             case VideoEventType.bufferingEnd:
-              if (_seekHoldMs == null) handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
+              _onLgBuffering(false, sourceId);
               break;
             case VideoEventType.bufferingUpdate:
               if (event.buffered != null && event.buffered!.isNotEmpty) {
@@ -2091,7 +2131,13 @@ class PlayerWebos extends PlayerBase {
       if (_seekHoldMs == null) _lastRawPositionMs = preSeekMs;
       _seekHoldMs = targetMs;
       _seekHoldTicks = 0;
-      if (state.playing) handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
+      _bufferedSinceSeek = false;
+      _slowSeekTimer?.cancel();
+      // LG stops within about 0.3 s and then reports buffering; on a slow connection it plays on.
+      _slowSeekTimer = Timer(const Duration(milliseconds: 700), () {
+        if (_isClosed || _currentSourceId != sourceId || _seekHoldMs == null || !state.playing) return;
+        handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
+      });
       _refreshActiveSubtitleCues();
     }
 

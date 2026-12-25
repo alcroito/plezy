@@ -5549,6 +5549,108 @@ class _RenderAssTextBlock extends RenderBox {
   }
 }
 
+/// Draws its child once into an image and reuses it, so blurred karaoke text is not rasterized again on
+/// every frame. Needs a `RepaintBoundary` around it: each paint renders the image anew.
+class WebosReusedCueImage extends SingleChildRenderObjectWidget {
+  final bool enabled;
+
+  /// How far blur, outline and shadow reach beyond the child.
+  final double overflow;
+  final double pixelRatio;
+
+  const WebosReusedCueImage({
+    super.key,
+    required this.enabled,
+    required this.overflow,
+    this.pixelRatio = 1.0,
+    super.child,
+  });
+
+  static const int maxImageBytes = 4 << 20;
+  static const int maxTotalBytes = 64 << 20;
+
+  static int totalBytes = 0;
+
+  static int imageCount = 0;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _RenderReusedCueImage(enabled, overflow, pixelRatio);
+
+  @override
+  void updateRenderObject(BuildContext context, RenderObject renderObject) {
+    (renderObject as _RenderReusedCueImage).update(enabled, overflow, pixelRatio);
+  }
+}
+
+class _RenderReusedCueImage extends RenderProxyBox {
+  _RenderReusedCueImage(this._enabled, this._overflow, this._pixelRatio);
+
+  bool _enabled;
+  double _overflow;
+  double _pixelRatio;
+  ui.Image? _image;
+  int _bytes = 0;
+
+  void update(bool enabled, double overflow, double pixelRatio) {
+    if (enabled == _enabled && overflow == _overflow && pixelRatio == _pixelRatio) return;
+    _enabled = enabled;
+    _overflow = overflow;
+    _pixelRatio = pixelRatio;
+    markNeedsPaint();
+  }
+
+  void _dropImage() {
+    if (_image == null) return;
+    _image!.dispose();
+    _image = null;
+    WebosReusedCueImage.totalBytes -= _bytes;
+    WebosReusedCueImage.imageCount--;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    _dropImage();
+    final bounds = (Offset.zero & size).inflate(_overflow);
+    final bytes = (bounds.width * _pixelRatio).ceil() * (bounds.height * _pixelRatio).ceil() * 4;
+    if (!_enabled ||
+        size.isEmpty ||
+        bytes > WebosReusedCueImage.maxImageBytes ||
+        WebosReusedCueImage.totalBytes + bytes > WebosReusedCueImage.maxTotalBytes) {
+      super.paint(context, offset);
+      return;
+    }
+    final layer = OffsetLayer();
+    final childContext = PaintingContext(layer, bounds);
+    super.paint(childContext, Offset.zero);
+    // ignore: invalid_use_of_protected_member
+    childContext.stopRecordingIfNeeded();
+    final image = layer.toImageSync(bounds, pixelRatio: _pixelRatio);
+    layer.dispose();
+    _image = image;
+    _bytes = bytes;
+    WebosReusedCueImage.totalBytes += bytes;
+    WebosReusedCueImage.imageCount++;
+    context.canvas.drawImageRect(
+      image,
+      Offset.zero & (bounds.size * _pixelRatio),
+      bounds.shift(offset),
+      Paint()..filterQuality = FilterQuality.low,
+    );
+  }
+
+  @override
+  void detach() {
+    _dropImage();
+    super.detach();
+  }
+
+  @override
+  void dispose() {
+    _dropImage();
+    super.dispose();
+  }
+}
+
 /// Per-cue outer padding of a non-positioned (aligned) cue.
 class WebosAlignedGroupEntry {
   final double left;
@@ -6122,6 +6224,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     if (changed) {
       _lastVisibleSnapshot = vis;
       _visiblePgsReady = ready;
+      _heavyScene = vis.length > (_heavyScene ? 20 : 40);
       _visibleSorted = List<WebosSubtitleCue>.of(vis)
         ..sort((a, b) {
           final lCmp = a.layer.compareTo(b.layer);
@@ -6156,6 +6259,9 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     return _effectiveEndMs;
   }
 
+  /// Karaoke with so many cues that drawing each one on every frame is too slow for the TV.
+  bool _heavyScene = false;
+
   int _slowFrames = 0;
   int _worstBuildMs = 0;
   int _worstRasterMs = 0;
@@ -6175,7 +6281,9 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     if (_slowFrames == 0 || _sinceSlowFrameLog.elapsedMilliseconds < 5000) return;
     appLogger.i(
       '[WebOS-Sub] $_slowFrames slow frames, up to ${_worstBuildMs}ms build and ${_worstRasterMs}ms raster, '
-      '$_mostCues cues visible',
+      '$_mostCues cues visible (now ${_visibleSorted.length}, '
+      '${_visibleSorted.where((c) => c.animTier == WebosCueAnimTier.contentAnimated).length} redrawn, '
+      '${WebosReusedCueImage.imageCount} reused, ${WebosReusedCueImage.totalBytes >> 20} MB)',
     );
     _slowFrames = _worstBuildMs = _worstRasterMs = _mostCues = 0;
     _sinceSlowFrameLog.reset();
@@ -6231,7 +6339,11 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
 
     final anyAnimatedVisible = _visibleSorted.any((c) => c.isAnimated);
     if (anyAnimatedVisible) {
-      if (clock.hasReportedPosition && clock.isAwaitingPostSeekTick) {
+      if (_heavyScene && !(clock.hasReportedPosition && clock.isAwaitingPostSeekTick)) {
+        // A running ticker redraws at 60 Hz; the video has 24 pictures per second.
+        _setTickerEnabled(false);
+        _armBoundaryTimer(const Duration(milliseconds: 40));
+      } else if (clock.hasReportedPosition && clock.isAwaitingPostSeekTick) {
         _setTickerEnabled(false);
         _armBoundaryTimer(Duration(milliseconds: clock.seekCooldownRemainingMs.clamp(16, 1250)));
       } else {
@@ -6481,6 +6593,31 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     );
   }
 
+  Widget _reusedImage(WebosSubtitleCue cue, Widget child, double screenW, double screenH) {
+    final scale = math.max(
+      screenW / (cue.playResX > 0 ? cue.playResX : 1920),
+      screenH / (cue.playResY > 0 ? cue.playResY : 1080),
+    );
+    final style = cue.style;
+    double overflow = 0.0;
+    for (final sp in cue.spans) {
+      final outline = math.max(sp.outlineX ?? style?.outline ?? 2.0, sp.outlineY ?? style?.outline ?? 2.0);
+      final shadow = math.max(
+        (sp.shadowX ?? style?.shadow ?? 1.5).abs(),
+        (sp.shadowY ?? style?.shadow ?? 1.5).abs(),
+      );
+      // Decorative fonts draw beyond their line box.
+      final glyphs = sp.drawingScale > 0 ? 0.0 : (sp.fontSize ?? style?.fontSize ?? 48.0) * 0.5;
+      overflow = math.max(overflow, outline * 1.75 + (sp.blur ?? 0.0) * 2.25 + shadow + glyphs);
+    }
+    return WebosReusedCueImage(
+      enabled: _heavyScene && cue.isAss,
+      overflow: overflow * scale + 8.0,
+      pixelRatio: cue.hasLargeAnimatedScale ? 2.0 : 1.0,
+      child: child,
+    );
+  }
+
   Widget _buildCueHost({
     required WebosSubtitleCue cue,
     required WebosSubtitleStyleConfig cfg,
@@ -6535,14 +6672,15 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
               wrapScreenClip: wrapScreenClip,
               isVectorDrawing: true,
               vectorTransforms: drawSpan.transforms,
-              child: RepaintBoundary(child: vecWidget),
+              child: RepaintBoundary(child: _reusedImage(cue, vecWidget, screenW, screenH)),
             );
           }
         }
         Widget staticInner = _buildCueTextStack(cue, cfg, screenW, screenH, 0);
         // Omit RepaintBoundary when \t(\fscx/\fscy) targets > 1.25x so zoom-ins never raster-blur.
-        if (!cue.hasLargeAnimatedScale) {
-          staticInner = RepaintBoundary(child: staticInner);
+        // Scenes with many cues trade that sharpness for speed.
+        if (!cue.hasLargeAnimatedScale || _heavyScene) {
+          staticInner = RepaintBoundary(child: _reusedImage(cue, staticInner, screenW, screenH));
         }
         return _WebosCompositorAnimatedCue(
           cue: cue,
@@ -7257,7 +7395,8 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     if (drawSpan != null) {
       final vecWidget = _buildVectorDrawingWidget(cue, drawSpan, screenW, screenH, elapsedMs);
       if (vecWidget != null) {
-        Widget res = _applyVectorTransformAndFade(cue, drawSpan.transforms, vecWidget, elapsedMs);
+        final content = cue.isAnimated ? vecWidget : _reusedImage(cue, vecWidget, screenW, screenH);
+        Widget res = _applyVectorTransformAndFade(cue, drawSpan.transforms, content, elapsedMs);
         if (!cue.isAnimated) {
           res = RepaintBoundary(child: res);
         }
@@ -7266,6 +7405,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     }
 
     Widget result = _buildCueTextStack(cue, cfg, screenW, screenH, elapsedMs);
+    if (!cue.isAnimated) result = _reusedImage(cue, result, screenW, screenH);
     result = _applyCueTransformAndFade(cue, result, elapsedMs);
 
     if (!cue.isAnimated) {

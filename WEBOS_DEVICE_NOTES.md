@@ -878,14 +878,22 @@ Reason: the TV is on 2.4 GHz Wi-Fi (117 Mbit/s link) and gets about 50 Mbit/s, o
 from the internet (measured with curl on 2026-12-25). The file reader took almost half of that next to
 a 46 Mbit/s remux and the video stalled.
 
-**Seeking**: LG plays on from its buffer and reports the old position until the target is loaded, for
-several seconds on that remux. Plezy keeps showing the target, reports buffering and hides subtitles
-until the position jumps near it (12 s limit). While paused LG's position does not change, so the stuck
-check stops there. The old picture and sound still run on; stopping them needs a trial on the TV.
+**Seeking**: LG plays on from its buffer for about 0.3 s, buffers, and sometimes plays for 30 ms and
+buffers a second time (`start buffering` / `stop buffering` in `/var/log/messages`). It reports the new
+position only 0.2 to 0.7 s after it plays again. Plezy keeps showing the target until then (12 s limit)
+and hides subtitles. The spinner follows LG's buffering events instead, and goes 0.3 s after the last
+one; without any event it appears after 0.7 s. While paused LG's position does not change, so the stuck
+check stops there. Not tried: pausing LG around a seek, which would also silence those first 0.3 s.
 
-**Heavy karaoke**: the opening of that title sent 17 MB of subtitle text in one request, with 194 lines
-starting within one second. The log lines `Parsed N server lines` and `N slow frames` show whether
-parsing or drawing is the slow part.
+**Heavy karaoke**: the opening of that title shows up to 359 cues at once, and frames took up to 0.58 s
+to rasterize but only 0.07 s to build. With more than 40 visible cues (until 20 or fewer), Plezy draws
+each cue once into an image (1080p, at most 64 MB in total) and reuses it, and updates 25 times per
+second instead of 60. Cues that animate colour, outline or blur are still redrawn. The effect on the TV
+is not measured yet; the log line `N slow frames` lists how many cues are redrawn and reused.
+
+**Stream limit**: ether counts Plezy's video, its file reader and the subtitle session as separate
+streams. With the default of 2 per viewer the session is refused ("Too many streams") and Plezy reads
+the subtitles from the file.
 
 **Resume position**: LG reports exactly 0 until the resume point is loaded (over 10 s on that remux).
 Plezy ignores that 0; before, it drew the subtitles of the opening and sent 0:00 as watch position.
