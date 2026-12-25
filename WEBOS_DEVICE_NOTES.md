@@ -813,8 +813,9 @@ playback had a position, and the mark was stored permanently in `appdata/webos_u
 On the G4 a seek 6 s after opening (LG still reported 0 ms) marked a working 1080p HEVC MKV, and every
 later play went to the server's stream. Now:
 
-- The check runs only after LG has reported a position past the resume point, waits about 3 s
-  (25 reads, 120 ms apart), and applies to seeks over 10 s (with keyframe snap-back tolerance from
+- The check runs only after LG has reported a position past the resume point, waits 12 s
+  (`stuckSeekLimit`; 3 s until 2026-12-25, too short on Wi-Fi: LG keeps reporting the old position
+  until it has buffered at the target), and applies to seeks over 10 s (with keyframe snap-back tolerance from
   the upstream pick `4f9879a3d`).
 - Marks are kept in memory for the app session only; the old file is deleted on first use.
 - **Retry Direct Play** clears marks: Settings > Playback > Player (all items), and the three-dot
@@ -867,7 +868,18 @@ forced transcode, and PGS in MKVs without a Cues index.
 Why step 1 exists: with only the file reader, a 43 Mbit/s remux needed 5.3 MB/s for the reader, which
 got 6-7 MB/s and starts 10 s behind after each seek. Subtitles flashed up late or never showed.
 
-Unit tests only, not yet tested on a TV.
+**Direct Play** (2026-12-25) uses steps 1 and 2 as well. Plezy registers a session with the same
+decision request as a later switch to the server's stream, but never opens its `start.m3u8`, so the
+server converts nothing. It does so only after LG reports a real position: ether takes a session that
+ends before a picture, or a narrower request after one, for a failed start and then forces a transcode
+(`startup_recovery.go`). Reason: on the TV's Wi-Fi (about 50 Mbit/s) the file reader took almost half
+the bandwidth of a 46 Mbit/s remux and the video stalled.
+
+**Resume position**: LG reports exactly 0 until the resume point is loaded (over 10 s on that remux).
+Plezy ignores that 0; before, it drew the subtitles of the opening and sent 0:00 as watch position.
+
+On the TV: step 1 on the server's stream worked (first lines after 0.4 s, video copied), and the resume
+fix worked. Step 1 in Direct Play and the 12 s seek limit have unit tests only.
 
 **Audio tracks on the server's stream** (2026-12-25, from `d188716e6`): the stream carries one audio
 track, so picking another reopens it at the current position with that track
