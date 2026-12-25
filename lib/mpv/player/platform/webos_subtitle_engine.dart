@@ -1802,7 +1802,7 @@ class WebosSubtitleParser {
     return cues;
   }
 
-  static WebosAssDocument parseAss(String rawContent) {
+  static WebosAssDocument parseAss(String rawContent, {int firstReadOrder = 0}) {
     final content = _stripBom(rawContent);
     int playResX = 384;
     int playResY = 288;
@@ -1814,7 +1814,7 @@ class WebosSubtitleParser {
     List<String>? styleFormat;
     List<String>? eventFormat;
     String section = '';
-    int order = 0;
+    int order = firstReadOrder;
 
     final lines = content.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
     for (final rawLine in lines) {
@@ -3174,6 +3174,7 @@ class WebosMkvSubtitleExtractor {
 
   int? _activeTrackNumber;
   bool _isPaused;
+  bool _isSuspended = false;
   int _streamCursorOffset = 0;
   int _currentClusterFileOffset = -1;
   int _currentClusterTimeMs = 0;
@@ -3364,6 +3365,23 @@ class WebosMkvSubtitleExtractor {
       _interruptActiveStream();
     }
   }
+
+  /// Stops reading the file while another source supplies the subtitles; header and fonts still load.
+  void setSuspended(bool suspended) {
+    if (_disposed || _isSuspended == suspended) return;
+    _isSuspended = suspended;
+    if (suspended) {
+      _interruptActiveStream();
+    } else {
+      notifySeek(getCurrentPositionMs(), forceRewind: true);
+    }
+  }
+
+  @visibleForTesting
+  bool get debugIsSuspended => _isSuspended;
+
+  /// The time in the file up to which subtitles have been read.
+  int get readPositionMs => _currentClusterTimeMs;
 
   int _effectivePositionMs() {
     final rawPos = getCurrentPositionMs();
@@ -4234,6 +4252,10 @@ class WebosMkvSubtitleExtractor {
     _maxBufferedTimeMs = initialPosMs;
 
     while (!_disposed) {
+      if (_isSuspended) {
+        await _sleepInterruptible(const Duration(seconds: 5));
+        continue;
+      }
       final nowPosMs = _effectivePositionMs();
       evictExpiredCues(nowPosMs);
 

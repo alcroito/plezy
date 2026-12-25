@@ -85,7 +85,7 @@ TODO:
 - [ ] On the TV: a title whose raw MKV read fails; expect one switch to burned subtitles
       (`[WebOS-Sub]` lines), no loop, no doubled subtitles.
 - [ ] Independent of this: ether issue braedonsaunders/ether#1179 (mixed H.264/HEVC ABR
-      ladder). Until it is fixed, Direct Stream on the LG player can still fail when it steps up
+      ladder). Fixed in ether 0.3.31; Plezy also opens only the top level now. Before, Direct Stream could fail when it stepped up
       to the HEVC level; see item 4.
 
 ## 4. a0d01f152: report X-Plex-Platform `webOS`

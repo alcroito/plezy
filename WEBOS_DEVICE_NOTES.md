@@ -834,22 +834,38 @@ Not yet tested on a TV.
    `hlsdemux2` stops with `streaming stopped, reason not-negotiated (-4)` (it cannot change codec
    mid-stream), which LG reports as `100 Playing error`. All five attempts failed 10-45 s in.
 
-ether already serves one level to `Plex for LG` and to platform `webOS`, but Plezy reports
-`Linux`. Reported as braedonsaunders/ether#1179. Plezy-side options (not done): open only the top
-level's playlist, or report platform `webOS` (`WEBOS_UPSTREAM_TODO.md` item 4).
+ether serves one level to `Plex for LG` and to platform `webOS`, but Plezy reports `Linux`.
+braedonsaunders/ether#1179 (fixed in 0.3.31) only removed levels with another codec: for an H.264
+file the copied original still comes with lower levels ether encodes. LG's player started at 360p and
+stayed at 720p on the TV (2026-12-25), so ether transcoded although it could copy. Plezy now reads the
+master playlist itself and opens the level with the highest bandwidth (`resolveTopHlsLevel`, log
+`Playing the top level only`). It keeps the master playlist when there is one level, separate audio,
+or the request fails. A connection slower than the file therefore buffers instead of dropping quality;
+pick a lower quality in Plezy for that.
 
-**Who draws the subtitles on the server's stream** (2026-12-25, idea from `c62603e4b`):
+**Who draws the subtitles on the server's stream** (2026-12-25). Plezy asks for `subtitles=none`, so
+the server can copy the video, and tries in this order:
 
-- Plezy draws embedded ASS, SSA, SRT and PGS from the original MKV, and asks for `subtitles=none`, so
-  a server can copy the video.
-- The server burns them in for other formats, files that are not MKV, reduced quality or a forced
-  transcode (reading the original costs its full bitrate), and MKVs without a Cues index (the reader
-  would have to read from the start to reach a resume position).
-- If the reader fails while the stream plays, Plezy reopens the stream once with the subtitle burned
-  in and draws nothing over it: header unreadable twice, three failed reads before the first good one
-  (503, other errors, a 200 without range support), no index, or a compressed text track (not
-  supported by the reader; PGS is). Later subtitle changes reopen the stream again; Off removes it.
-- `PlaybackInitializationResult.primarySubtitleBurnedByServer` tells the app which case applies.
+1. **Text from the server** (ASS, SSA, SRT; `WebosServerSubtitleStream` in
+   `webos_server_subtitles.dart`): `/subtitles/:/transcode/universal/start` with the parameters of the
+   running `start.m3u8`, plus `format=ass`, `subtitleStreamID` and `offset`. ether 0.4.1 starts 10 s
+   before the offset, sends a minute at once and then 1.5x real time, with the original ASS styles.
+   The file reader then loads only the header and fonts. A seek outside the received part, or playback
+   faster than the server sends, asks again.
+2. **The file reader** (`WebosMkvSubtitleExtractor`; also PGS): reads the original MKV next to the
+   video, so it needs the file's full bitrate again. Used when the server gives no ASS script in three
+   attempts or its lines arrive late.
+3. **Burned in by the server** (re-encodes the video): when the reader fails too (header unreadable
+   twice, three failed reads before the first good one, no index, compressed text track) or stays
+   behind playback for 20 s. The stream is reopened once with the subtitle burned in and nothing is
+   drawn over it. Later subtitle changes reopen it again; Off removes it.
+
+The server burns them in from the start for other formats, files that are not MKV, reduced quality or a
+forced transcode, and PGS in MKVs without a Cues index.
+`PlaybackInitializationResult.primarySubtitleBurnedByServer` tells the app which case applies.
+
+Why step 1 exists: with only the file reader, a 43 Mbit/s remux needed 5.3 MB/s for the reader, which
+got 6-7 MB/s and starts 10 s behind after each seek. Subtitles flashed up late or never showed.
 
 Unit tests only, not yet tested on a TV.
 

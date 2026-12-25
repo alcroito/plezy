@@ -57,6 +57,7 @@ hardware video through LG's `NDL_media` and a custom subtitle engine.
 | `vendor/` | Upstream Dart dependencies adjusted for Dart 3.10 |
 | `lib/mpv/player/platform/player_webos.dart` | Video player on top of `video_player_webos` (NDL) |
 | `lib/mpv/player/platform/webos_subtitle_engine.dart` | ASS/SSA, SRT/VTT, PGS rendering and MKV subtitle demuxing |
+| `lib/mpv/player/platform/webos_server_subtitles.dart` | Subtitles sent by the server and top HLS level during a Direct Stream |
 | `lib/main.dart` | webOS key, back-policy and pointer hooks (`_installWebosBackAndNavigationHooks`) |
 | `lib/mpv/player/platform/webos_subtitle_engine.dart` `WebosDirectStreamFallbackRegistry` | Unseekable MKVs (session only) and the switch to the server's stream; cleared by "Retry Direct Play" (Settings > Playback, item menus) |
 | `lib/utils/app_logger.dart` | Also appends every log line to the app's `appdata/plezy_runtime.log` on the TV (native stderr: `plezy_native.log`) |

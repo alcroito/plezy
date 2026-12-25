@@ -16,6 +16,7 @@ import '../../../media/media_source_info.dart';
 import '../../../utils/app_logger.dart';
 import '../../models.dart';
 import '../player_base.dart';
+import 'webos_server_subtitles.dart';
 import 'webos_subtitle_engine.dart';
 
 /// Transparent punch-through layer so the hardware NDL video plane underneath
@@ -148,6 +149,12 @@ class PlayerWebos extends PlayerBase {
   /// The app chose this burned stream and reloads it when the subtitle changes.
   bool _burnNegotiatedByApp = false;
   String? _subtitleReaderFailure;
+
+  /// The `start.m3u8` request of the server's stream that is playing.
+  String? _serverStreamUrl;
+  WebosServerSubtitleStream? _serverSubtitles;
+  String? _serverSubtitleFailure;
+  DateTime? _readerBehindSince;
 
   bool get subtitleIsBurnedIn => _burnedSubTrackId != null;
   bool _isCurrentStreamHls = false;
@@ -633,11 +640,72 @@ class PlayerWebos extends PlayerBase {
     for (final track in _pendingMediaInfo?.subtitleTracks ?? const <MediaSubtitleTrack>[]) {
       if ('s_${track.id}' != id) continue;
       final drawable =
-          _subtitleReaderFailure == null && WebosDirectStreamFallbackRegistry.canDrawMkvSubtitle(track.codec);
+          _serverCanSend(track) ||
+          (_subtitleReaderFailure == null && WebosDirectStreamFallbackRegistry.canDrawMkvSubtitle(track.codec));
       return drawable ? null : track.id;
     }
     return null;
   }
+
+  bool _serverCanSend(MediaSubtitleTrack track) =>
+      _serverSubtitleFailure == null &&
+      WebosServerSubtitleStream.servesUrl(_serverStreamUrl) &&
+      WebosServerSubtitleStream.supports(track.codec);
+
+  /// Takes the selected subtitle from the server while its stream plays, so the TV does not have to
+  /// download the original file next to the video. The file reader stays idle meanwhile.
+  void _syncServerSubtitles() {
+    MediaSubtitleTrack? wanted;
+    final id = _selectedSubTrackId;
+    if (_isCurrentStreamHls && _burnedSubTrackId == null && id != null && !_subIdToExternalUri.containsKey(id)) {
+      wanted = _pendingMediaInfo?.subtitleTracks.where((t) => 's_${t.id}' == id && _serverCanSend(t)).firstOrNull;
+    }
+    _mkvExtractor?.setSuspended(wanted != null);
+    if (_serverSubtitles?.trackId == (wanted == null ? null : id)) return;
+    _serverSubtitles?.dispose();
+    _serverSubtitles = null;
+    if (wanted == null) return;
+    final sourceId = _currentSourceId;
+    _serverSubtitles = WebosServerSubtitleStream.open(
+      startUrl: _serverStreamUrl!,
+      trackId: id!,
+      streamId: wanted.id,
+      startMs: _targetResumeStartMs > 0 ? _targetResumeStartMs : currentSourcePositionMs,
+      positionMs: () => currentSourcePositionMs,
+      durationMs: () => state.duration.inMilliseconds,
+      onCues: _refreshActiveSubtitleCues,
+      onUnavailable: (reason) {
+        if (_isClosed || _currentSourceId != sourceId) return;
+        appLogger.w('[WebOS-Sub] No subtitles from the server ($reason); reading them from the file');
+        _serverSubtitleFailure = reason;
+        _syncServerSubtitles();
+        _refreshActiveSubtitleCues();
+        unawaited(_updateServerSubtitle());
+      },
+    );
+  }
+
+  @visibleForTesting
+  WebosServerSubtitleStream? get debugServerSubtitles => _serverSubtitles;
+
+  @visibleForTesting
+  WebosMkvSubtitleExtractor? get debugSubtitleReader => _mkvExtractor;
+
+  /// Gives up on the file reader when it stays behind playback; only the server can help then.
+  void _checkReaderKeepsUp(WebosMkvSubtitleExtractor reader, int nowMs) {
+    if (!_isCurrentStreamHls || !state.playing || reader.readPositionMs + 1000 >= nowMs) {
+      _readerBehindSince = null;
+      return;
+    }
+    final since = _readerBehindSince ??= DateTime.now();
+    if (_subtitleReaderFailure != null || DateTime.now().difference(since) < readerBehindLimit) return;
+    _subtitleReaderFailure = 'cannot keep up with playback';
+    appLogger.w('[WebOS-Sub] The file reader is at ${reader.readPositionMs}ms, playback at ${nowMs}ms; giving up');
+    unawaited(_updateServerSubtitle());
+  }
+
+  @visibleForTesting
+  static Duration readerBehindLimit = const Duration(seconds: 20);
 
   void _startSubtitleReader(String url, Map<String, String>? headers, {required int sourceId, bool paused = false}) {
     _cachedMkvSubTrackId = null;
@@ -768,6 +836,12 @@ class PlayerWebos extends PlayerBase {
       }
     }
 
+    if (isHls && !isLive && !audioOnly && registry.hasSessionFor(resolvedUri)) {
+      _serverStreamUrl = resolvedUri;
+      resolvedUri = await resolveTopHlsLevel(resolvedUri);
+      if (_isClosed || _currentSourceId != sourceId) return null;
+    }
+
     final payloadJson = sourceStart.inMilliseconds > 0
         ? jsonEncode({
             'option': {
@@ -813,6 +887,9 @@ class PlayerWebos extends PlayerBase {
           if (dsUrl != null && dsUrl.isNotEmpty) {
             resolvedUri = _resolveUrlWithHeaders(dsUrl, media.headers);
             _lastResolvedUri = resolvedUri;
+            _serverStreamUrl = resolvedUri;
+            resolvedUri = await resolveTopHlsLevel(resolvedUri);
+            if (_isClosed || _currentSourceId != sourceId) return null;
             isHls = true;
             _isCurrentStreamHls = true;
             _activeHlsAudioStreamId = _requestedAudioStreamId;
@@ -852,6 +929,7 @@ class PlayerWebos extends PlayerBase {
           _subIdToEmbeddedOrderIndex.isNotEmpty) {
         _startSubtitleReader(mkvUrlForSubs, media.headers, sourceId: sourceId, paused: !play);
       }
+      _syncServerSubtitles();
 
       // Pre-load selected subtitle if external/streamable
       if (_selectedSubTrackId != null) {
@@ -1435,6 +1513,9 @@ class PlayerWebos extends PlayerBase {
         activeSubtitleCues.value = const [];
       }
       _mkvExtractor?.setActiveTrackNumber(null);
+    } else if (_serverSubtitles != null) {
+      _serverSubtitles!.keepUp(nowMs);
+      sourceCues = _serverSubtitles?.cues;
     } else {
       final extractor = _mkvExtractor;
       if (extractor != null && extractor.subtitleTracksInOrder.isNotEmpty) {
@@ -1445,6 +1526,7 @@ class PlayerWebos extends PlayerBase {
           }
           extractor.setActiveTrackNumber(chosenTrackNum);
           sourceCues = extractor.cuesByTrackNumber[chosenTrackNum];
+          _checkReaderKeepsUp(extractor, nowMs);
         } else {
           if (extractor.activeTrackNumber != null && activeSubtitleCues.value.isNotEmpty) {
             activeSubtitleCues.value = const [];
@@ -1620,6 +1702,11 @@ class PlayerWebos extends PlayerBase {
     _pendingAudioHotSwapStreamId = null;
     _burnedSubTrackId = null;
     _subtitleReaderFailure = null;
+    _serverSubtitles?.dispose();
+    _serverSubtitles = null;
+    _serverSubtitleFailure = null;
+    _serverStreamUrl = null;
+    _readerBehindSince = null;
     _cachedMkvSubTrackId = null;
     _cachedMkvTrackListLen = -1;
     _cachedMkvTrackNum = null;
@@ -1708,6 +1795,10 @@ class PlayerWebos extends PlayerBase {
       _openStartedAt = DateTime.now();
       WebosSubtitleClock.instance.notifySeek(targetPosMs, holdBlankUntilTick: true);
       _burnedSubTrackId = burnedId == null ? null : 's_$burnedId';
+      _serverStreamUrl = resolvedDsUri;
+      _readerBehindSince = null;
+      _serverSubtitles?.dispose();
+      _serverSubtitles = null;
       final rawMkvUrl = registry.lastRawMkvUrl;
       if (burnedId != null) {
         _mkvExtractor?.dispose();
@@ -1719,6 +1810,9 @@ class PlayerWebos extends PlayerBase {
       } else if (_subtitleReaderFailure == null && rawMkvUrl != null && _subIdToEmbeddedOrderIndex.isNotEmpty) {
         _startSubtitleReader(rawMkvUrl, _lastHeaders, sourceId: sourceId);
       }
+      final streamUri = await resolveTopHlsLevel(resolvedDsUri);
+      if (_isClosed || _currentSourceId != sourceId) return false;
+      _syncServerSubtitles();
 
       _stopPositionTimer();
       final eventSub = _videoEventSub;
@@ -1743,7 +1837,7 @@ class PlayerWebos extends PlayerBase {
       final newTexId = await _webosPlatform.create(
         DataSource(
           sourceType: DataSourceType.network,
-          uri: resolvedDsUri,
+          uri: streamUri,
           formatHint: VideoFormat.hls,
           httpHeaders: payloadJson.isNotEmpty ? {'payload': payloadJson} : const <String, String>{},
         ),
@@ -1898,6 +1992,8 @@ class PlayerWebos extends PlayerBase {
         return;
       }
       _mkvExtractor?.notifySeek(targetMs);
+      _serverSubtitles?.seek(targetMs);
+      _readerBehindSince = null;
       _saw702Error = false;
       _seekVerificationActive = true;
       bool seekFailed = false;
@@ -2015,6 +2111,7 @@ class PlayerWebos extends PlayerBase {
     if (track.id == SubtitleTrack.off.id || track.id == 'no') {
       _selectedSubTrackId = null;
       updateSelectedSubtitleTrack('no');
+      _syncServerSubtitles();
       unawaited(_updateServerSubtitle());
       _refreshActiveSubtitleCues();
       return;
@@ -2025,6 +2122,7 @@ class PlayerWebos extends PlayerBase {
       _subIdToExternalUri[track.id] = _resolveUrlWithHeaders(track.uri!, _lastHeaders);
     }
     unawaited(_ensureSubtitleLoaded(track.id));
+    _syncServerSubtitles();
     unawaited(_updateServerSubtitle());
     _refreshActiveSubtitleCues();
   }

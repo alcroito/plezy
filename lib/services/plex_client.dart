@@ -1,4 +1,5 @@
 import '../mpv/player/platform/player_webos.dart';
+import '../mpv/player/platform/webos_server_subtitles.dart';
 import '../mpv/player/platform/webos_subtitle_engine.dart';
 import 'dart:async';
 import 'dart:io' show Platform;
@@ -3925,12 +3926,15 @@ class PlexClient
   /// option. Only an explicit refusal gates Plex direct play; a device the
   /// hardware probe reports without a decoder still direct-plays, as it
   /// always has on Plex.
-  /// Whether the webOS player draws [track] over the server's stream itself, reading it from the
-  /// original file. Not at a reduced quality: that read costs the full bitrate.
+  /// Whether the webOS player draws [track] over the server's stream itself, taking it from the
+  /// server as text or reading it from the original file. Not at a reduced quality: that read costs the full bitrate.
   bool _playerDrawsSubtitle(MediaSubtitleTrack? track, PlexVideoPlaybackData data, PlaybackInitializationOptions options) {
     if (!Platform.isLinux || track == null || (track.key?.isNotEmpty ?? false)) return false;
     if (!options.qualityPreset.isOriginal || options.forceTranscode) return false;
-    if (WebosDirectStreamFallbackRegistry.instance.lacksIndex(options.metadata.id)) return false;
+    if (WebosDirectStreamFallbackRegistry.instance.lacksIndex(options.metadata.id) &&
+        !WebosServerSubtitleStream.supports(track.codec)) {
+      return false;
+    }
     final path = Uri.tryParse(_trackStreamUrl(data.videoUrl, options) ?? '')?.path.toLowerCase() ?? '';
     final container = _selectedVersion(data)?.container?.toLowerCase();
     if (container != 'mkv' && !path.endsWith('.mkv')) return false;
