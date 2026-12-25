@@ -108,6 +108,7 @@ extension _VideoPlayerSeekingMethods on VideoPlayerScreenState {
       if (_live.captureBuffer != null) _liveSeek.seekBy(delta.inSeconds);
       return;
     }
+    currentPlayer.holdForSeek();
     _relativeSkip.seekBy(delta);
   }
 }

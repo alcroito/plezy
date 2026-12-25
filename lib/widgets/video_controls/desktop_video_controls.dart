@@ -590,6 +590,7 @@ class DesktopVideoControlsState extends State<DesktopVideoControls> {
       final stepMs = (baseStepMs * effectiveMultiplier).clamp(500, 120_000).toInt();
       final step = Duration(milliseconds: stepMs);
 
+      widget.player.holdForSeek();
       _timelineSeek.seekBy(isForward ? step : -step);
 
       // Move only the preview while the key is held; commit a single seek once

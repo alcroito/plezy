@@ -15,6 +15,7 @@ import 'package:webos_native_player/webos_native_player.dart';
 import '../../../media/media_source_info.dart';
 import '../../../utils/app_logger.dart';
 import '../../models.dart';
+import '../player.dart';
 import '../player_base.dart';
 import 'webos_server_subtitles.dart';
 import 'webos_subtitle_engine.dart';
@@ -118,7 +119,7 @@ enum WebosFeedMode {
 
 /// Hardware-accelerated player implementation for LG webOS (Starfish / NDL_media)
 /// with built-in ASS/SRT subtitle rendering & MKV live subtitle demuxing.
-class PlayerWebos extends PlayerBase {
+class PlayerWebos extends PlayerBase implements SeekHold {
   static const _dummyMethodChannel = MethodChannel('com.plezy/webos_player_noop');
   static const _dummyEventChannel = EventChannel('com.plezy/webos_player_noop/events');
   static const _auxWebosChannel = MethodChannel('videoplayer_webos');
@@ -168,6 +169,14 @@ class PlayerWebos extends PlayerBase {
   bool _bufferedSinceSeek = false;
   Timer? _bufferingSettleTimer;
   Timer? _slowSeekTimer;
+
+  /// LG is paused for a seek while the app still counts as playing, so nothing plays between steps.
+  bool _parked = false;
+  Timer? _parkTimer;
+  DateTime? _lastSeekPressAt;
+  DateTime? _seekSentAt;
+  Future<void> Function()? _unsentSeek;
+  int? _rawPositionWhenLoaded;
   WebosServerSubtitleStream? _serverSubtitles;
   String? _serverSubtitleFailure;
   DateTime? _readerBehindSince;
@@ -1039,6 +1048,7 @@ class PlayerWebos extends PlayerBase {
               break;
 
             case VideoEventType.isPlayingStateUpdate:
+              if (_parked) break;
               final isPlaying = event.isPlaying ?? false;
               _syncPlaybackRunningState(isPlaying, sourceId: sourceId);
               _refreshActiveSubtitleCues();
@@ -1479,9 +1489,18 @@ class PlayerWebos extends PlayerBase {
     if (target == null) return false;
     final jumped = posMs < previousMs - 200 || posMs > previousMs + elapsedMs * state.rate + 700;
     final nearTarget = posMs >= target - 12000 && posMs <= target + 4500;
-    // After several quick seeks the old position can be close to the target by chance.
-    final settled = _bufferedSinceSeek || _seekHoldTicks * 90 >= 1000;
-    final arrived = (settled && (posMs - target).abs() <= 1500) || (jumped && nearTarget);
+    if (_parked) {
+      if (_seekSentAt != null && jumped && nearTarget) _bufferedSinceSeek = true;
+      return true;
+    }
+    // Between quick seeks the old position is often near the new target. It only counts once LG has
+    // loaded this seek and reports something new.
+    final bool arrived;
+    if (_bufferedSinceSeek) {
+      arrived = nearTarget && ((posMs - target).abs() <= 1500 || posMs != _rawPositionWhenLoaded);
+    } else {
+      arrived = _seekHoldTicks * 90 >= 1000 && ((posMs - target).abs() <= 1500 || (jumped && nearTarget));
+    }
     if (!arrived && ++_seekHoldTicks * 90 < stuckSeekLimit.inMilliseconds) return true;
     appLogger.i('[WebOS-NDL] Seek to ${target}ms ${arrived ? 'arrived' : 'gave up'} at ${posMs}ms after ~${_seekHoldTicks * 90}ms');
     _endSeekHold();
@@ -1506,6 +1525,8 @@ class PlayerWebos extends PlayerBase {
       return;
     }
     _bufferedSinceSeek = true;
+    _rawPositionWhenLoaded = _lastRawPositionMs;
+    if (_parked) return;
     final seekAt = _lastSeekAt;
     if (seekAt == null || DateTime.now().difference(seekAt) > const Duration(seconds: 15)) {
       handlePropertyChange('paused-for-cache', false, sourceId: sourceId);
@@ -1518,7 +1539,71 @@ class PlayerWebos extends PlayerBase {
     });
   }
 
+  @override
+  void holdForSeek() {
+    if (_isClosed || _native != null || !_ndlPositionKnown || !state.playing || _isHotSwapping) return;
+    _lastSeekPressAt = DateTime.now();
+    _park();
+  }
+
+  void _park() {
+    final texId = _textureId;
+    if (_parked || texId == null) return;
+    _parked = true;
+    _seekSentAt = null;
+    _bufferingSettleTimer?.cancel();
+    _slowSeekTimer?.cancel();
+    unawaited(_webosPlatform.pause(texId).catchError((_) {}));
+    _parkTimer?.cancel();
+    _parkTimer = Timer.periodic(const Duration(milliseconds: 50), (_) => _checkParked());
+  }
+
+  void _checkParked() {
+    if (!_parked || _isClosed) return;
+    final now = DateTime.now();
+    int since(DateTime? at) => at == null ? 1 << 30 : now.difference(at).inMilliseconds;
+    final sincePress = since(_lastSeekPressAt);
+    final unsent = _unsentSeek;
+    if (unsent != null) {
+      if (sincePress < 350) return;
+      _unsentSeek = null;
+      unawaited(unsent());
+      return;
+    }
+    final sentAt = _seekSentAt;
+    if (sentAt == null) {
+      // The key was pressed but no seek followed.
+      if (sincePress > 2500) _unpark();
+      return;
+    }
+    final sinceSent = since(sentAt);
+    // LG may not report buffering while paused, so it is not waited for without a sign of it.
+    final loaded = _bufferedSinceSeek || (!_lgBuffering && sinceSent >= 1200) || sinceSent >= 12000;
+    if (!loaded || sincePress < 700) return;
+    appLogger.i(
+      '[WebOS-NDL] Seek to ${_seekHoldMs}ms resumes after ${sinceSent}ms '
+      '(${_bufferedSinceSeek ? 'loaded' : 'LG reported no loading'})',
+    );
+    _unpark();
+  }
+
+  void _unpark() {
+    final texId = _textureId;
+    _clearParked();
+    if (_isClosed || texId == null) return;
+    if (!_lgBuffering) handlePropertyChange('paused-for-cache', false, sourceId: _currentSourceId);
+    unawaited(_webosPlatform.play(texId).catchError((_) {}));
+  }
+
+  void _clearParked() {
+    _parked = false;
+    _parkTimer?.cancel();
+    _seekSentAt = null;
+  }
+
   void _resetLgBuffering() {
+    _clearParked();
+    _unsentSeek = null;
     _lgBuffering = false;
     _bufferingSettleTimer?.cancel();
     _slowSeekTimer?.cancel();
@@ -1864,7 +1949,7 @@ class PlayerWebos extends PlayerBase {
       return;
     }
     final texId = _textureId;
-    if (_isClosed || texId == null) return;
+    if (_isClosed || texId == null || _parked) return;
     await _webosPlatform.play(texId);
     if (_isClosed || _textureId != texId) return;
     _syncPlaybackRunningState(true, sourceId: _currentSourceId);
@@ -1880,6 +1965,12 @@ class PlayerWebos extends PlayerBase {
     }
     final texId = _textureId;
     if (_isClosed || texId == null) return;
+    if (_parked) {
+      _clearParked();
+      final unsent = _unsentSeek;
+      _unsentSeek = null;
+      if (unsent != null) unawaited(unsent());
+    }
     await _webosPlatform.pause(texId);
     if (_isClosed || _textureId != texId) return;
     _syncPlaybackRunningState(false, sourceId: _currentSourceId);
@@ -2020,6 +2111,7 @@ class PlayerWebos extends PlayerBase {
               _refreshActiveSubtitleCues();
               break;
             case VideoEventType.isPlayingStateUpdate:
+              if (_parked) break;
               final isPlaying = event.isPlaying ?? false;
               _syncPlaybackRunningState(isPlaying, sourceId: sourceId);
               _refreshActiveSubtitleCues();
@@ -2131,13 +2223,10 @@ class PlayerWebos extends PlayerBase {
       if (_seekHoldMs == null) _lastRawPositionMs = preSeekMs;
       _seekHoldMs = targetMs;
       _seekHoldTicks = 0;
-      _bufferedSinceSeek = false;
-      _slowSeekTimer?.cancel();
-      // LG stops within about 0.3 s and then reports buffering; on a slow connection it plays on.
-      _slowSeekTimer = Timer(const Duration(milliseconds: 700), () {
-        if (_isClosed || _currentSourceId != sourceId || _seekHoldMs == null || !state.playing) return;
+      if (state.playing && !_isHotSwapping) {
+        _park();
         handlePropertyChange('paused-for-cache', true, sourceId: sourceId);
-      });
+      }
       _refreshActiveSubtitleCues();
     }
 
@@ -2145,77 +2234,102 @@ class PlayerWebos extends PlayerBase {
       if (_isClosed || _currentSourceId != sourceId || _seekGeneration != seekGen || _textureId != texId) {
         return;
       }
-      _mkvExtractor?.notifySeek(targetMs);
-      _serverSubtitles?.seek(targetMs);
-      _readerBehindSince = null;
-      _saw702Error = false;
-      _seekVerificationActive = true;
-      bool seekFailed = false;
-      try {
-        try {
-          await _webosPlatform.seekTo(texId, target);
-        } catch (e) {
-          appLogger.w('[WebOS-NDL] seekTo(${targetMs}ms) threw exception: $e');
-          seekFailed = true;
-        }
-
-        // Normal hardware decoders snap backward up to one GOP (~2-8 s) to the nearest
-        // preceding keyframe; allow up to 10 s backward snap-back without treating it
-        // as an unseekable MKV. Error 702 and seekTo exceptions still hot-swap immediately.
-        if (!_isCurrentStreamHls && (targetMs - preSeekMs).abs() > 10000) {
-          if (!seekFailed && !_saw702Error && !_ndlPositionKnown) {
-            // Before the first real position (still loading or resuming) LG reports 0, which is not a stuck seek.
-            appLogger.i('[WebOS-NDL] Seek to ${targetMs}ms before playback reported a position; not checking for a stuck playhead');
-          } else if (!seekFailed && !_saw702Error) {
-            // LG keeps reporting the old position until it has buffered at the target, on Wi-Fi for over 3 s.
-            final attempts = stuckSeekLimit.inMilliseconds ~/ 120;
-            for (int i = 0; i < attempts; i++) {
-              await Future<void>.delayed(const Duration(milliseconds: 120));
-              if (_isClosed ||
-                  _currentSourceId != sourceId ||
-                  _seekGeneration != seekGen ||
-                  _textureId != texId ||
-                  _saw702Error ||
-                  _isHotSwapping ||
-                  !state.playing) {
-                // While paused LG keeps the old position, which says nothing about the seek.
-                break;
-              }
-              try {
-                final cur = await _webosPlatform.getPosition(texId);
-                final curMs = cur.inMilliseconds;
-                if (curMs >= targetMs - 10000 && curMs <= targetMs + 4500) {
-                  break; // Seek landed (allowing preceding-keyframe snap-back).
-                }
-                if (i == attempts - 1 && (curMs - preSeekMs).abs() < 2000) {
-                  appLogger.w('[WebOS-NDL] Playhead stuck at ${curMs}ms after seekTo(${targetMs}ms) on MKV');
-                  seekFailed = true;
-                }
-              } catch (posErr) {
-                appLogger.w('[WebOS-NDL] getPosition($texId) failed during seek verify: $posErr');
-                seekFailed = true;
-                break;
-              }
-            }
-          }
-        }
-        if ((seekFailed || _saw702Error) &&
-            !_isClosed &&
-            _currentSourceId == sourceId &&
-            _seekGeneration == seekGen &&
-            _textureId == texId &&
-            !_isCurrentStreamHls &&
-            !_isHotSwapping) {
-          appLogger.i('[WebOS-NDL] Unseekable MKV detected during seek; hot-swapping to Direct Stream at ${targetMs}ms');
-          await _hotSwapToDirectStream(targetMs);
-        }
-        _refreshActiveSubtitleCues();
-      } finally {
-        if (_seekGeneration == seekGen) {
-          _seekVerificationActive = false;
-        }
+      Future<void> send() => _sendSeek(target, preSeekMs: preSeekMs, seekGen: seekGen, sourceId: sourceId, texId: texId);
+      final pressedAt = _lastSeekPressAt;
+      if (_parked && pressedAt != null && DateTime.now().difference(pressedAt).inMilliseconds < 350) {
+        // More steps may follow; [_checkParked] sends only the last target.
+        _unsentSeek = send;
+        return;
       }
+      _unsentSeek = null;
+      await send();
     });
+  }
+
+  Future<void> _sendSeek(
+    Duration target, {
+    required int preSeekMs,
+    required int seekGen,
+    required int sourceId,
+    required int texId,
+  }) async {
+    final targetMs = target.inMilliseconds;
+    bool isCurrent() =>
+        !_isClosed && _currentSourceId == sourceId && _seekGeneration == seekGen && _textureId == texId;
+    if (!isCurrent()) return;
+    _mkvExtractor?.notifySeek(targetMs);
+    _serverSubtitles?.seek(targetMs);
+    _readerBehindSince = null;
+    _saw702Error = false;
+    _seekVerificationActive = true;
+    _bufferedSinceSeek = false;
+    _rawPositionWhenLoaded = null;
+    _seekHoldTicks = 0;
+    _lastSeekAt = DateTime.now();
+    if (_parked) _seekSentAt = _lastSeekAt;
+    bool seekFailed = false;
+    try {
+      await _webosPlatform.seekTo(texId, target);
+    } catch (e) {
+      appLogger.w('[WebOS-NDL] seekTo(${targetMs}ms) threw exception: $e');
+      seekFailed = true;
+    }
+
+    // Normal hardware decoders snap backward up to one GOP (~2-8 s) to the nearest
+    // preceding keyframe; allow up to 10 s backward snap-back without treating it
+    // as an unseekable MKV. Error 702 and seekTo exceptions still hot-swap immediately.
+    if (!seekFailed && !_saw702Error && !_isCurrentStreamHls && (targetMs - preSeekMs).abs() > 10000) {
+      if (_ndlPositionKnown) {
+        // Not awaited: the app sends the next seek only once this one has returned.
+        unawaited(_watchForStuckSeek(targetMs, preSeekMs: preSeekMs, isCurrent: isCurrent));
+        return;
+      }
+      // Before the first real position (still loading or resuming) LG reports 0, which is not a stuck seek.
+      appLogger.i('[WebOS-NDL] Seek to ${targetMs}ms before playback reported a position; not checking for a stuck playhead');
+    }
+    await _finishSeek(targetMs, failed: seekFailed, isCurrent: isCurrent);
+  }
+
+  Future<void> _watchForStuckSeek(int targetMs, {required int preSeekMs, required bool Function() isCurrent}) async {
+    // LG keeps reporting the old position until it has buffered at the target, on Wi-Fi for over 3 s.
+    final attempts = stuckSeekLimit.inMilliseconds ~/ 120;
+    var failed = false;
+    for (int i = 0; i < attempts; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      // While paused LG keeps the old position, which says nothing about the seek.
+      if (!isCurrent() || _saw702Error || _isHotSwapping || !state.playing) break;
+      try {
+        final curMs = (await _webosPlatform.getPosition(_textureId!)).inMilliseconds;
+        if (curMs >= targetMs - 10000 && curMs <= targetMs + 4500 && (curMs - preSeekMs).abs() >= 2000) {
+          break; // Seek landed (allowing preceding-keyframe snap-back).
+        }
+        if (_parked) {
+          i--;
+          continue;
+        }
+        if (i == attempts - 1 && (curMs - preSeekMs).abs() < 2000) {
+          appLogger.w('[WebOS-NDL] Playhead stuck at ${curMs}ms after seekTo(${targetMs}ms) on MKV');
+          failed = true;
+        }
+      } catch (posErr) {
+        if (!isCurrent()) break;
+        appLogger.w('[WebOS-NDL] getPosition failed during seek verify: $posErr');
+        failed = true;
+        break;
+      }
+    }
+    await _finishSeek(targetMs, failed: failed, isCurrent: isCurrent);
+  }
+
+  Future<void> _finishSeek(int targetMs, {required bool failed, required bool Function() isCurrent}) async {
+    if (!isCurrent()) return;
+    if ((failed || _saw702Error) && !_isCurrentStreamHls && !_isHotSwapping) {
+      appLogger.i('[WebOS-NDL] Unseekable MKV detected during seek; hot-swapping to Direct Stream at ${targetMs}ms');
+      await _hotSwapToDirectStream(targetMs);
+      if (_isClosed) return;
+    }
+    _refreshActiveSubtitleCues();
+    _seekVerificationActive = false;
   }
 
   @override

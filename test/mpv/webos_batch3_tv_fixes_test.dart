@@ -414,6 +414,9 @@ void main() {
         fakePlatform.currentPosition = const Duration(milliseconds: 10400);
       };
       await webosPlayer.seek(const Duration(seconds: 90));
+      for (var i = 0; i < 100 && fakePlatform.createdDataSources.length < 2; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
       expect(fakePlatform.createdDataSources, hasLength(2));
       expect(fakePlatform.createdDataSources.last.formatHint, VideoFormat.hls);
       expect(fakePlatform.createdDataSources.last.uri, 'http://example.local/start.m3u8');

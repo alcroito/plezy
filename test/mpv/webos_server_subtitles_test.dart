@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show Rect;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -423,40 +424,69 @@ void main() {
     expect(WebosDirectStreamFallbackRegistry.instance.isKnownUnseekable('rk'), isFalse);
   }));
 
-  test('the spinner after a seek follows the buffering LG reports', () => real(() async {
+  test('quick steps freeze the picture, send one seek and resume once LG has loaded it', () => real(() async {
     final server = await serve();
     server.file = _buildIndexedMkv();
     final (player, _) = await play(server, position: const Duration(seconds: 60), directPlay: true);
     await until(() => player.state.position == const Duration(seconds: 60), 'the first position');
-    await until(() => !player.state.buffering, 'the end of the initial loading');
     void lg(VideoEventType type) => platform.emitEvent(1, VideoEvent(eventType: type));
     platform.onSeekTo = (_, _) async {};
-    final seek = player.seek(const Duration(seconds: 40));
+    final plays = platform.playCount;
+    final positions = <Duration>[];
+    final sub = player.streams.position.listen(positions.add);
 
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    expect(player.state.buffering, isFalse, reason: 'the old sound still plays');
+    for (final target in const [50, 40, 30]) {
+      player.holdForSeek();
+      await player.seek(Duration(seconds: target));
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+    }
+    expect(platform.pauseCount, 1);
+    expect(platform.seeks, isEmpty);
+    platform.emitEvent(1, VideoEvent(eventType: VideoEventType.isPlayingStateUpdate, isPlaying: false));
+    expect(player.state.playing, isTrue, reason: 'only LG is paused, not the playback');
+
+    await until(() => platform.seeks.isNotEmpty, 'the seek');
     lg(VideoEventType.bufferingStart);
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+    expect(platform.playCount, plays);
     expect(player.state.buffering, isTrue);
 
-    // LG plays for 30 ms and buffers again.
-    final spinner = <bool>[];
-    final sub = player.streams.buffering.listen(spinner.add);
     lg(VideoEventType.bufferingEnd);
-    await Future<void>.delayed(const Duration(milliseconds: 30));
-    lg(VideoEventType.bufferingStart);
-    await Future<void>.delayed(const Duration(milliseconds: 500));
-    expect(spinner, isNot(contains(false)));
-    expect(player.state.buffering, isTrue);
-
-    // It goes away although LG has not reported the new position yet.
-    lg(VideoEventType.bufferingEnd);
-    await until(() => !player.state.buffering, 'the spinner to go', seconds: 1);
-    expect(player.state.position, const Duration(seconds: 40));
-    platform.currentPosition = const Duration(seconds: 39);
-    await until(() => player.state.position == const Duration(seconds: 39), 'the reported position');
+    await until(() => platform.playCount == plays + 1, 'playback', seconds: 1);
     expect(player.state.buffering, isFalse);
+    // LG still reports the old position for a moment.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(player.state.position, const Duration(seconds: 30));
+    platform.currentPosition = const Duration(seconds: 29);
+    await until(() => player.state.position == const Duration(seconds: 29), 'the new position');
+    expect(platform.seeks.map((s) => s.$2), [const Duration(seconds: 30)]);
+    expect(positions.where((p) => p.inSeconds >= 60), isEmpty);
     await sub.cancel();
-    await seek;
+  }));
+
+  test('an old position near the next target does not end that seek', () => real(() async {
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    final (player, _) = await play(server, position: const Duration(seconds: 90), directPlay: true);
+    await until(() => player.state.position == const Duration(seconds: 90), 'the first position');
+    platform.onSeekTo = (_, _) async {};
+    await player.seek(const Duration(seconds: 100));
+    platform.emitEvent(1, VideoEvent(eventType: VideoEventType.bufferingStart));
+    platform.emitEvent(1, VideoEvent(eventType: VideoEventType.bufferingEnd));
+    await Future<void>.delayed(const Duration(milliseconds: 600));
+    expect(player.state.position, const Duration(seconds: 100));
+  }));
+
+  test('playback resumes when a press is not followed by a seek', () => real(() async {
+    final server = await serve();
+    server.file = _buildIndexedMkv();
+    final (player, _) = await play(server, position: const Duration(seconds: 60), directPlay: true);
+    await until(() => player.state.position == const Duration(seconds: 60), 'the first position');
+    final plays = platform.playCount;
+    player.holdForSeek();
+    expect(platform.pauseCount, 1);
+    await until(() => platform.playCount == plays + 1, 'playback', seconds: 4);
+    expect(player.state.playing, isTrue);
   }));
 
   test('pausing while a seek loads does not switch to the server stream', () => real(() async {
@@ -512,6 +542,21 @@ void main() {
       addTearDown(stream.dispose);
       return stream;
     }
+
+    test('large scripts are parsed in an isolate, drawings included', () async {
+      WebosServerSubtitleStream.inlineParseLimit = 0;
+      addTearDown(() => WebosServerSubtitleStream.inlineParseLimit = 24 * 1024);
+      final script =
+          '[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n[Events]\n'
+          'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+          r'Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\clip(m 0 0 l 9 0 9 9)\p1}m 5 5 l 25 5 25 15 5 15';
+      final cues = await WebosServerSubtitleStream.debugParseInIsolate(script);
+      final path = cues.single.spans.single.compiledVectorPath!;
+      expect((path.width, path.height), (20, 10));
+      expect(path.rawPath.getBounds(), const Rect.fromLTRB(5, 5, 25, 15));
+      expect(path.normalizedPath.getBounds(), const Rect.fromLTRB(0, 0, 20, 10));
+      expect(cues.single.clip!.vectorPath!.rawPath.getBounds(), const Rect.fromLTRB(0, 0, 9, 9));
+    });
 
     test('a seek asks again only outside the part already received', () => real(() async {
       final server = await serve();

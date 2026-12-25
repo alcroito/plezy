@@ -878,18 +878,22 @@ Reason: the TV is on 2.4 GHz Wi-Fi (117 Mbit/s link) and gets about 50 Mbit/s, o
 from the internet (measured with curl on 2026-12-25). The file reader took almost half of that next to
 a 46 Mbit/s remux and the video stalled.
 
-**Seeking**: LG plays on from its buffer for about 0.3 s, buffers, and sometimes plays for 30 ms and
-buffers a second time (`start buffering` / `stop buffering` in `/var/log/messages`). It reports the new
-position only 0.2 to 0.7 s after it plays again. Plezy keeps showing the target until then (12 s limit)
-and hides subtitles. The spinner follows LG's buffering events instead, and goes 0.3 s after the last
-one; without any event it appears after 0.7 s. While paused LG's position does not change, so the stuck
-check stops there. Not tried: pausing LG around a seek, which would also silence those first 0.3 s.
+**Seeking**: after a seek LG plays on from its buffer for about 0.3 s, buffers, sometimes plays for 30 ms
+and buffers again (`start buffering` / `stop buffering` in `/var/log/messages`), and reports the new
+position 0.2 to 0.7 s after it plays again. Plezy therefore pauses LG at the first step press while the app
+still counts as playing (`_parked`), sends one seek 0.35 s after the last press, and resumes when LG
+reports the end of buffering, at the earliest 0.7 s after the last press. If LG reports no buffering while
+paused, playback resumes after 1.2 s; the log line `resumes after` says which case it was. The target
+stays on screen until LG reports a new position for this seek (12 s limit), and subtitles are hidden.
+While paused LG's position does not change, so the stuck check does not count that time.
 
-**Heavy karaoke**: the opening of that title shows up to 359 cues at once, and frames took up to 0.58 s
-to rasterize but only 0.07 s to build. With more than 40 visible cues (until 20 or fewer), Plezy draws
-each cue once into an image (1080p, at most 64 MB in total) and reuses it, and updates 25 times per
-second instead of 60. Cues that animate colour, outline or blur are still redrawn. The effect on the TV
-is not measured yet; the log line `N slow frames` lists how many cues are redrawn and reused.
+**Heavy karaoke**: the opening of that title shows up to 359 cues at once, nearly all of them animating
+their own colour, outline or blur. Frames took up to 0.58 s to rasterize and 0.08 s to build, and parsing
+the text blocked the app for 0.3 to 0.8 s at a time. Text over 24 kB is now parsed in an isolate; `Path`
+objects are built on first use because isolates cannot create them. With more than 40 visible cues (until
+20 or fewer) Plezy draws each cue into an image (1080p, at most 64 MB in total), moves and fades that
+image 25 times per second, and redraws its look only every 80 ms, up to 640 ms while frames are slow.
+The log lines `Heavy scene` and `N slow frames` show an example cue and the current interval.
 
 **Stream limit**: ether counts Plezy's video, its file reader and the subtitle session as separate
 streams. With the default of 2 per viewer the session is refused ("Too many streams") and Plezy reads

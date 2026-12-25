@@ -853,16 +853,24 @@ class WebosSubtitlePreferenceStore {
 
 /// Pre-compiled ASS vector drawing (\p1..\pN and vector \clip/\iclip).
 class WebosCompiledVectorPath {
-  final Path rawPath;
-  final Path normalizedPath;
+  final List<(String cmd, List<double> coords)> _points;
   final double minX;
   final double minY;
   final double width;
   final double height;
 
-  const WebosCompiledVectorPath({
-    required this.rawPath,
-    required this.normalizedPath,
+  /// Built on first use: subtitles are parsed in an isolate, where `Path` is not available.
+  late final Path rawPath = () {
+    final path = Path()..fillType = PathFillType.nonZero;
+    _walk(_points, path, (_, _) {});
+    return path;
+  }();
+  late final Path normalizedPath = (minX != 0.0 || minY != 0.0)
+      ? (rawPath.shift(Offset(-minX, -minY))..fillType = PathFillType.nonZero)
+      : rawPath;
+
+  WebosCompiledVectorPath._(
+    this._points, {
     required this.minX,
     required this.minY,
     required this.width,
@@ -916,7 +924,23 @@ class WebosCompiledVectorPath {
       if (y > maxY) maxY = y;
     }
 
-    final builtRawPath = Path()..fillType = PathFillType.nonZero;
+    _walk(rawPoints, null, trackPt);
+    if (!minX.isFinite || !minY.isFinite) return null;
+
+    return WebosCompiledVectorPath._(
+      rawPoints,
+      minX: minX,
+      minY: minY,
+      width: math.max(1.0, maxX - minX),
+      height: math.max(1.0, maxY - minY),
+    );
+  }
+
+  static void _walk(
+    List<(String cmd, List<double> coords)> rawPoints,
+    Path? builtRawPath,
+    void Function(double x, double y) trackPt,
+  ) {
     bool hasOpenSubpath = false;
     double lastX = 0.0;
     double lastY = 0.0;
@@ -924,12 +948,12 @@ class WebosCompiledVectorPath {
     for (final (cmd, coords) in rawPoints) {
       if ((cmd == 'm' || cmd == 'n') && coords.length >= 2) {
         if (cmd == 'm' && hasOpenSubpath) {
-          builtRawPath.close();
+          builtRawPath?.close();
         }
         final x = coords[0];
         final y = coords[1];
         trackPt(x, y);
-        builtRawPath.moveTo(x, y);
+        builtRawPath?.moveTo(x, y);
         hasOpenSubpath = true;
         lastX = x;
         lastY = y;
@@ -937,7 +961,7 @@ class WebosCompiledVectorPath {
           final lx = coords[i];
           final ly = coords[i + 1];
           trackPt(lx, ly);
-          builtRawPath.lineTo(lx, ly);
+          builtRawPath?.lineTo(lx, ly);
           lastX = lx;
           lastY = ly;
         }
@@ -947,10 +971,10 @@ class WebosCompiledVectorPath {
           final ly = coords[i + 1];
           trackPt(lx, ly);
           if (!hasOpenSubpath) {
-            builtRawPath.moveTo(lx, ly);
+            builtRawPath?.moveTo(lx, ly);
             hasOpenSubpath = true;
           } else {
-            builtRawPath.lineTo(lx, ly);
+            builtRawPath?.lineTo(lx, ly);
           }
           lastX = lx;
           lastY = ly;
@@ -964,10 +988,10 @@ class WebosCompiledVectorPath {
           trackPt(x2, y2);
           trackPt(x3, y3);
           if (!hasOpenSubpath) {
-            builtRawPath.moveTo(x1, y1);
+            builtRawPath?.moveTo(x1, y1);
             hasOpenSubpath = true;
           }
-          builtRawPath.cubicTo(x1, y1, x2, y2, x3, y3);
+          builtRawPath?.cubicTo(x1, y1, x2, y2, x3, y3);
           lastX = x3;
           lastY = y3;
         }
@@ -989,46 +1013,29 @@ class WebosCompiledVectorPath {
             final c3y = (p1.dy + 2.0 * p2.dy) / 3.0;
             final c4x = (p1.dx + 4.0 * p2.dx + p3.dx) / 6.0;
             final c4y = (p1.dy + 4.0 * p2.dy + p3.dy) / 6.0;
-            if (i == 0) builtRawPath.lineTo(c1x, c1y);
-            builtRawPath.cubicTo(c2x, c2y, c3x, c3y, c4x, c4y);
+            if (i == 0) builtRawPath?.lineTo(c1x, c1y);
+            builtRawPath?.cubicTo(c2x, c2y, c3x, c3y, c4x, c4y);
           }
           lastX = pts.last.dx;
           lastY = pts.last.dy;
         } else {
           for (int i = 1; i < pts.length; i++) {
-            builtRawPath.lineTo(pts[i].dx, pts[i].dy);
+            builtRawPath?.lineTo(pts[i].dx, pts[i].dy);
           }
           lastX = pts.last.dx;
           lastY = pts.last.dy;
         }
       } else if (cmd == 'c') {
         if (hasOpenSubpath) {
-          builtRawPath.close();
+          builtRawPath?.close();
           hasOpenSubpath = false;
         }
       }
     }
 
     if (hasOpenSubpath) {
-      builtRawPath.close();
+      builtRawPath?.close();
     }
-
-    if (!minX.isFinite || !minY.isFinite) return null;
-
-    final normPath = (minX != 0.0 || minY != 0.0)
-        ? (builtRawPath.shift(Offset(-minX, -minY))..fillType = PathFillType.nonZero)
-        : builtRawPath;
-    final w = math.max(1.0, maxX - minX);
-    final h = math.max(1.0, maxY - minY);
-
-    return WebosCompiledVectorPath(
-      rawPath: builtRawPath,
-      normalizedPath: normPath,
-      minX: minX,
-      minY: minY,
-      width: w,
-      height: h,
-    );
   }
 }
 
@@ -5537,6 +5544,7 @@ class _RenderAssTextBlock extends RenderBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    if (_spans.every((s) => s.fillColor.a == 0 && s.outlineColor.a == 0 && (s.shadowColor?.a ?? 0) == 0)) return;
     final pic = _ensurePicture();
     if (offset == Offset.zero) {
       context.canvas.drawPicture(pic);
@@ -5874,6 +5882,12 @@ class _WebosContentAnimatedCue extends StatefulWidget {
   final bool wrapScreenClip;
   final Widget Function(int elapsedMs) buildContent;
 
+  /// In scenes with many cues the content is drawn less often than it moves.
+  final bool heavy;
+  final int Function(int elapsedMs) contentElapsedMs;
+  final Widget Function(int contentMs) buildReused;
+  final Widget Function(Widget content, int elapsedMs) applyMotion;
+
   const _WebosContentAnimatedCue({
     required this.cue,
     required this.tickNotifier,
@@ -5883,6 +5897,10 @@ class _WebosContentAnimatedCue extends StatefulWidget {
     required this.isPositioned,
     required this.wrapScreenClip,
     required this.buildContent,
+    required this.heavy,
+    required this.contentElapsedMs,
+    required this.buildReused,
+    required this.applyMotion,
   });
 
   @override
@@ -5891,6 +5909,8 @@ class _WebosContentAnimatedCue extends StatefulWidget {
 
 class _WebosContentAnimatedCueState extends State<_WebosContentAnimatedCue> {
   int? _lastRenderedElapsed;
+  int? _reusedContentMs;
+  Widget? _reusedContent;
 
   @override
   void initState() {
@@ -5907,6 +5927,12 @@ class _WebosContentAnimatedCueState extends State<_WebosContentAnimatedCue> {
     }
     if (!identical(oldWidget.cue, widget.cue)) {
       _lastRenderedElapsed = null;
+    }
+    if (!identical(oldWidget.cue, widget.cue) ||
+        oldWidget.screenW != widget.screenW ||
+        oldWidget.screenH != widget.screenH ||
+        oldWidget.heavy != widget.heavy) {
+      _reusedContentMs = null;
     }
   }
 
@@ -5930,7 +5956,18 @@ class _WebosContentAnimatedCueState extends State<_WebosContentAnimatedCue> {
     final elapsed = widget.resolveElapsedMs(cue);
     _lastRenderedElapsed = elapsed;
 
-    Widget res = widget.buildContent(elapsed);
+    Widget res;
+    if (widget.heavy) {
+      final contentMs = widget.contentElapsedMs(elapsed);
+      if (_reusedContent == null || cue.needsUpdateBetween(_reusedContentMs, contentMs)) {
+        _reusedContent = widget.buildReused(contentMs);
+      }
+      _reusedContentMs = contentMs;
+      res = widget.applyMotion(_reusedContent!, elapsed);
+    } else {
+      _reusedContent = null;
+      res = widget.buildContent(elapsed);
+    }
     if (widget.isPositioned) {
       res = _WebosSubtitleOverlayState._wrapPositionedCue(
         cue: cue,
@@ -6224,7 +6261,9 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     if (changed) {
       _lastVisibleSnapshot = vis;
       _visiblePgsReady = ready;
-      _heavyScene = vis.length > (_heavyScene ? 20 : 40);
+      final heavy = vis.length > (_heavyScene ? 20 : 40);
+      final becameHeavy = heavy && !_heavyScene;
+      _heavyScene = heavy;
       _visibleSorted = List<WebosSubtitleCue>.of(vis)
         ..sort((a, b) {
           final lCmp = a.layer.compareTo(b.layer);
@@ -6233,7 +6272,9 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
           if (sCmp != 0) return sCmp;
           return a.readOrder.compareTo(b.readOrder);
         });
-      _lastTickElapsedByCue.removeWhere((k, _) => !_visibleSorted.contains(k));
+      final visible = _visibleSorted.toSet();
+      _lastTickElapsedByCue.removeWhere((k, _) => !visible.contains(k));
+      if (becameHeavy) _logHeavySample();
     }
     return changed;
   }
@@ -6262,6 +6303,52 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
   /// Karaoke with so many cues that drawing each one on every frame is too slow for the TV.
   bool _heavyScene = false;
 
+  /// How often a cue's colours, outline and blur are redrawn in such a scene. Position, scale and
+  /// opacity still follow every update. Grows while frames are slow.
+  int _contentIntervalMs = _minContentIntervalMs;
+  static const _minContentIntervalMs = 80;
+  static const _maxContentIntervalMs = 640;
+  int _slowSinceChange = 0;
+  int _fastSinceChange = 0;
+
+  void _adaptContentInterval(FrameTiming t) {
+    final ms = t.rasterDuration.inMilliseconds;
+    if (ms > 60) {
+      _fastSinceChange = 0;
+      if (++_slowSinceChange < 2) return;
+      _contentIntervalMs = math.min(_contentIntervalMs * 2, _maxContentIntervalMs);
+      _slowSinceChange = 0;
+    } else if (ms < 25) {
+      _slowSinceChange = 0;
+      if (++_fastSinceChange < 50) return;
+      _contentIntervalMs = math.max(_contentIntervalMs ~/ 2, _minContentIntervalMs);
+      _fastSinceChange = 0;
+    }
+  }
+
+  /// [elapsedMs] rounded to the redraw interval, shifted per cue so they do not all redraw at once.
+  int _contentElapsedMs(WebosSubtitleCue cue, int elapsedMs) {
+    final shift = (cue.readOrder * 37) % _contentIntervalMs;
+    final rounded = (elapsedMs + shift) ~/ _contentIntervalMs * _contentIntervalMs - shift;
+    return rounded.clamp(0, cue.endMs - cue.startMs);
+  }
+
+  String? _loggedHeavySample;
+
+  void _logHeavySample() {
+    final cue = _visibleSorted.where((c) => c.animTier == WebosCueAnimTier.contentAnimated).firstOrNull;
+    if (cue == null || _loggedHeavySample != null) return;
+    final sp = cue.spans.first;
+    final tr = sp.transforms;
+    bool any(Object? Function(WebosAssTransform) pick) => tr.any((t) => pick(t) != null);
+    _loggedHeavySample =
+        '${cue.spans.length} spans, ${tr.length} transforms, drawing=${cue.hasVectorDrawing}, '
+        'clip=${cue.clip != null}/${cue.clip?.vectorPath != null}, size=${sp.fontSize}, blur=${sp.blur}, '
+        'border=${sp.outlineX}, ${cue.endMs - cue.startMs}ms, animates '
+        '${[if (any((t) => t.primaryRgb ?? t.outlineRgb ?? t.shadowRgb)) 'colour', if (any((t) => t.alpha1 ?? t.alpha3 ?? t.alpha4)) 'alpha', if (any((t) => t.blur)) 'blur', if (any((t) => t.outlineX ?? t.outlineY)) 'border', if (any((t) => t.fontSize ?? t.letterSpacing)) 'size', if (any((t) => t.scaleX ?? t.scaleY)) 'scale', if (any((t) => t.rotationX ?? t.rotationY ?? t.rotationZ)) 'rotation', if (any((t) => t.clipRect)) 'clip'].join('+')}';
+    appLogger.i('[WebOS-Sub] Heavy scene with ${_visibleSorted.length} cues, for example: $_loggedHeavySample');
+  }
+
   int _slowFrames = 0;
   int _worstBuildMs = 0;
   int _worstRasterMs = 0;
@@ -6272,6 +6359,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
   void _onFrameTimings(List<FrameTiming> timings) {
     if (_visibleSorted.isEmpty && _slowFrames == 0) return;
     for (final t in timings) {
+      if (_heavyScene) _adaptContentInterval(t);
       if (t.buildDuration.inMilliseconds + t.rasterDuration.inMilliseconds < 80) continue;
       _slowFrames++;
       _worstBuildMs = math.max(_worstBuildMs, t.buildDuration.inMilliseconds);
@@ -6282,7 +6370,7 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     appLogger.i(
       '[WebOS-Sub] $_slowFrames slow frames, up to ${_worstBuildMs}ms build and ${_worstRasterMs}ms raster, '
       '$_mostCues cues visible (now ${_visibleSorted.length}, '
-      '${_visibleSorted.where((c) => c.animTier == WebosCueAnimTier.contentAnimated).length} redrawn, '
+      '${_visibleSorted.where((c) => c.animTier == WebosCueAnimTier.contentAnimated).length} redrawn every $_contentIntervalMs ms, '
       '${WebosReusedCueImage.imageCount} reused, ${WebosReusedCueImage.totalBytes >> 20} MB)',
     );
     _slowFrames = _worstBuildMs = _worstRasterMs = _mostCues = 0;
@@ -6593,6 +6681,30 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     );
   }
 
+  static WebosAssSpan? _drawingOf(WebosSubtitleCue cue) =>
+      cue.spans.where((s) => s.drawingScale > 0 && s.compiledVectorPath != null).firstOrNull;
+
+  Widget _buildReusedContent(
+    WebosSubtitleCue cue,
+    WebosSubtitleStyleConfig cfg,
+    double screenW,
+    double screenH,
+    int elapsedMs,
+  ) {
+    final drawSpan = _drawingOf(cue);
+    final content =
+        (drawSpan == null ? null : _buildVectorDrawingWidget(cue, drawSpan, screenW, screenH, elapsedMs)) ??
+        _buildCueTextStack(cue, cfg, screenW, screenH, elapsedMs);
+    return RepaintBoundary(child: _reusedImage(cue, content, screenW, screenH));
+  }
+
+  static Widget _applyMotion(WebosSubtitleCue cue, Widget content, int elapsedMs) {
+    final drawSpan = _drawingOf(cue);
+    return drawSpan != null
+        ? _applyVectorTransformAndFade(cue, drawSpan.transforms, content, elapsedMs)
+        : _applyCueTransformAndFade(cue, content, elapsedMs);
+  }
+
   Widget _reusedImage(WebosSubtitleCue cue, Widget child, double screenW, double screenH) {
     final scale = math.max(
       screenW / (cue.playResX > 0 ? cue.playResX : 1920),
@@ -6601,14 +6713,19 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
     final style = cue.style;
     double overflow = 0.0;
     for (final sp in cue.spans) {
-      final outline = math.max(sp.outlineX ?? style?.outline ?? 2.0, sp.outlineY ?? style?.outline ?? 2.0);
+      var outline = math.max(sp.outlineX ?? style?.outline ?? 2.0, sp.outlineY ?? style?.outline ?? 2.0);
+      var blur = sp.blur ?? 0.0;
+      for (final t in sp.transforms) {
+        outline = math.max(outline, math.max(t.outlineX ?? 0.0, t.outlineY ?? 0.0));
+        blur = math.max(blur, t.blur ?? 0.0);
+      }
       final shadow = math.max(
         (sp.shadowX ?? style?.shadow ?? 1.5).abs(),
         (sp.shadowY ?? style?.shadow ?? 1.5).abs(),
       );
       // Decorative fonts draw beyond their line box.
       final glyphs = sp.drawingScale > 0 ? 0.0 : (sp.fontSize ?? style?.fontSize ?? 48.0) * 0.5;
-      overflow = math.max(overflow, outline * 1.75 + (sp.blur ?? 0.0) * 2.25 + shadow + glyphs);
+      overflow = math.max(overflow, outline * 1.75 + blur * 2.25 + shadow + glyphs);
     }
     return WebosReusedCueImage(
       enabled: _heavyScene && cue.isAss,
@@ -6702,6 +6819,10 @@ class _WebosSubtitleOverlayState extends State<WebosSubtitleOverlay>
           screenH: screenH,
           isPositioned: isPositioned,
           wrapScreenClip: wrapScreenClip,
+          heavy: _heavyScene && cue.isAss,
+          contentElapsedMs: (elapsedMs) => _contentElapsedMs(cue, elapsedMs),
+          buildReused: (contentMs) => _buildReusedContent(cue, cfg, screenW, screenH, contentMs),
+          applyMotion: (content, elapsedMs) => _applyMotion(cue, content, elapsedMs),
           buildContent: (elapsedMs) => _buildCueWidget(cue, cfg, screenW, screenH, elapsedMs),
         );
     }

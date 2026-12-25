@@ -66,6 +66,7 @@ extension _PlexVideoControlsPlaybackInputMethods on _PlexVideoControlsState {
 
     if (widget.player.state.duration.inMilliseconds <= 0) return;
 
+    widget.player.holdForSeek();
     _registerSkipFeedback(isForward: forward, travelled: _hiddenSeek.seekBy(delta));
   }
 

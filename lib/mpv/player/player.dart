@@ -455,3 +455,15 @@ abstract class Player {
     throw UnsupportedError('Player is not supported on this platform');
   }
 }
+
+/// A backend that would play on between the steps of a seek and can stop until the target is final.
+abstract interface class SeekHold {
+  void holdForSeek();
+}
+
+extension PlayerSeekHold on Player {
+  /// A step seek has begun; [seek] follows once the target is final.
+  void holdForSeek() {
+    if (this case final SeekHold player) player.holdForSeek();
+  }
+}

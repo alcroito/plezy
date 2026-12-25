@@ -6,12 +6,12 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:plezy/mpv/player/platform/webos_subtitle_engine.dart';
 
-WebosSubtitleCue _karaoke(int i, {bool isAss = true}) => WebosSubtitleCue(
+WebosSubtitleCue _karaoke(int i, {List<WebosAssTransform> transforms = const []}) => WebosSubtitleCue(
   startMs: 0,
   endMs: 5000,
   text: 'K$i',
-  spans: [WebosAssSpan(text: 'K$i', blur: 6, outlineX: 4, outlineY: 4)],
-  isAss: isAss,
+  spans: [WebosAssSpan(text: 'K$i', blur: 6, outlineX: 4, outlineY: 4, transforms: transforms)],
+  isAss: true,
   posX: 40.0 + (i % 10) * 180,
   posY: 80.0 + (i ~/ 10) * 120,
   fadeInMs: 200,
@@ -95,6 +95,26 @@ void main() {
     expect(WebosReusedCueImage.imageCount, 0);
     expect(WebosReusedCueImage.totalBytes, 0);
     await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('cues that animate blur and colour are redrawn less often than they move', (tester) async {
+    const glow = [WebosAssTransform(t1: 0, t2: 5000, blur: 12, outlineRgb: Color(0xFFFF0000))];
+    cues.value = [for (var i = 0; i < 60; i++) _karaoke(i, transforms: glow)];
+    await pump(tester, WebosSubtitleOverlay(activeCues: cues, styleConfig: style));
+    expect(WebosReusedCueImage.imageCount, 60);
+
+    final builds = WebosSubtitleOverlay.debugAnimatedCueBuildCount;
+    final drawn = WebosAssTextBlock.debugPictureRecordCount;
+    for (var ms = 1010; ms <= 1330; ms += 40) {
+      WebosSubtitleClock.instance.notifySeek(ms);
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    final moved = WebosSubtitleOverlay.debugAnimatedCueBuildCount - builds;
+    final redrawn = WebosAssTextBlock.debugPictureRecordCount - drawn;
+    expect(moved, greaterThan(60 * 7));
+    expect(redrawn, inInclusiveRange(60 * 3, 60 * 5));
+    await tester.pumpWidget(const SizedBox());
+    expect(WebosReusedCueImage.totalBytes, 0);
   });
 
   testWidgets('a playing scene with many cues does not redraw at 60 Hz', (tester) async {

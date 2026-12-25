@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -136,6 +137,12 @@ class WebosServerSubtitleStream {
   bool _firstFlush = true;
   final StringBuffer _header = StringBuffer();
   final List<String> _pending = [];
+  Future<void>? _parsing;
+
+  /// Larger scripts are parsed in another isolate; karaoke otherwise blocks the app for up to 0.8 s.
+  @visibleForTesting
+  static int inlineParseLimit = 24 * 1024;
+  static const _maxParseLength = 400 * 1024;
 
   @visibleForTesting
   static Uri requestUri(Uri start, int streamId, int fromMs) => start.replace(
@@ -177,6 +184,7 @@ class WebosServerSubtitleStream {
     _client?.close(force: true);
     _client = null;
     _pending.clear();
+    _parsing = null;
   }
 
   void _restart(int fromMs, {bool keepCues = false}) {
@@ -240,7 +248,9 @@ class WebosServerSubtitleStream {
       error = '${e.runtimeType}';
     }
     if (gen != _generation) return;
-    _flush(gen);
+    while (gen == _generation && (_pending.isNotEmpty || _parsing != null)) {
+      await _flush(gen);
+    }
     if (gen != _generation) return;
     if (error == null) {
       // A long stretch without dialogue looks like an early end, so ask once more before believing it.
@@ -254,21 +264,54 @@ class WebosServerSubtitleStream {
     _fail(error, fromMs);
   }
 
-  void _flush(int gen) {
+  Future<void> _flush(int gen) {
     _flushTimer?.cancel();
     _flushTimer = null;
-    if (gen != _generation || _pending.isEmpty) return;
-    final script = '$_header${_pending.join('\n')}';
-    final parsing = Stopwatch()..start();
-    final added = WebosSubtitleParser.parseAss(script, firstReadOrder: _readOrder).cues;
-    if (parsing.elapsedMilliseconds >= 50) {
-      appLogger.i(
-        '[WebOS-Sub] Parsed ${_pending.length} server lines (${script.length ~/ 1024} kB) in '
-        '${parsing.elapsedMilliseconds}ms, up to ${added.lastOrNull?.startMs}ms, playback at ${_positionMs()}ms',
-      );
+    if (gen != _generation) return Future.value();
+    final running = _parsing;
+    if (running != null) return running;
+    late final Future<void> parsing;
+    parsing = _parsePending(gen).whenComplete(() {
+      if (gen == _generation) _parsing = null;
+    });
+    return _parsing = parsing;
+  }
+
+  Future<void> _parsePending(int gen) async {
+    while (gen == _generation && _pending.isNotEmpty) {
+      var count = 0;
+      var length = 0;
+      while (count < _pending.length && (count == 0 || length < _maxParseLength)) {
+        length += _pending[count++].length;
+      }
+      final script = '$_header${_pending.take(count).join('\n')}';
+      _pending.removeRange(0, count);
+      final readOrder = _readOrder;
+      _readOrder += count;
+      final parsing = Stopwatch()..start();
+      final added = length <= inlineParseLimit ? _parse(script, readOrder) : await _parseInIsolate(script, readOrder);
+      if (gen != _generation) return;
+      if (parsing.elapsedMilliseconds >= 50) {
+        appLogger.i(
+          '[WebOS-Sub] Parsed $count server lines (${length ~/ 1024} kB) in ${parsing.elapsedMilliseconds}ms, '
+          'up to ${added.lastOrNull?.startMs}ms, playback at ${_positionMs()}ms',
+        );
+      }
+      _add(added);
     }
-    _readOrder += _pending.length;
-    _pending.clear();
+  }
+
+  static List<WebosSubtitleCue> _parse(String script, int readOrder) =>
+      WebosSubtitleParser.parseAss(script, firstReadOrder: readOrder).cues;
+
+  // Static, so the closure does not capture the stream with its sockets and timers.
+  static Future<List<WebosSubtitleCue>> _parseInIsolate(String script, int readOrder) =>
+      Isolate.run(() => _parse(script, readOrder));
+
+  @visibleForTesting
+  static Future<List<WebosSubtitleCue>> debugParseInIsolate(String script) => _parseInIsolate(script, 0);
+
+  void _add(List<WebosSubtitleCue> added) {
     if (added.isEmpty) return;
     if (_firstFlush) {
       _firstFlush = false;
